@@ -9,9 +9,12 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 # mode_check disables hotkey registration, sound effects and real pastes.
-from mode_check import dictation as app, make_app
+from mode_check import make_app
 from elevenlabs.realtime import scribe
+import audio
 import settings
+import transcription
+from elevenlabs.realtime.connection import RealtimeConnection
 from name_spelling import NameSpellings
 from vocabulary import parse_keyterms, parse_library
 
@@ -49,12 +52,11 @@ class FirstChunkTests(unittest.IsolatedAsyncioTestCase):
         self.library = root / "keyterm_library.json"
         self.library.write_text('[" 原詞 ", "原詞"]')
         self.enterContext(patch.object(settings, "LIBRARY_PATH", self.library))
-        self.enterContext(patch.object(app.pyaudio, "PyAudio", Mock()))
-        self.enterContext(patch.object(app.DictationApp, "_ensure_audio_stream", lambda _: None))
-        self.enterContext(patch.object(app, "FINAL_TRANSCRIPT_TIMEOUT_SECONDS", 0.001))
+        self.enterContext(patch.object(audio.pyaudio, "PyAudio", Mock()))
+        self.enterContext(patch.object(transcription, "FINAL_TRANSCRIPT_TIMEOUT_SECONDS", 0.001))
         self.enterContext(patch.dict(os.environ, ELEVENLABS_API_KEY="offline"))
         self.connect = self.enterContext(patch.object(scribe, "websocket_connect", AsyncMock()))
-        self.enterContext(patch.object(app.RealtimeConnection, "_start_message_handler", AsyncMock()))
+        self.enterContext(patch.object(RealtimeConnection, "_start_message_handler", AsyncMock()))
 
     async def capture(self, client, *, flush=False):
         ws = self.connect.return_value = AsyncMock()
@@ -86,7 +88,7 @@ class FirstChunkTests(unittest.IsolatedAsyncioTestCase):
     async def test_v2_and_batch_never_get_a_library(self):
         self.assertNotIn("keyterm_library", await self.capture(make_app("live", "v2")))
         client = make_app("batch", "v3")
-        convert = client.elevenlabs.speech_to_text.convert = Mock(return_value=Mock(text=""))
+        convert = client.scribe.client.speech_to_text.convert = Mock(return_value=Mock(text=""))
         await client.start_recording()
         assert client.active is not None
         client.active.capture(b"aa")

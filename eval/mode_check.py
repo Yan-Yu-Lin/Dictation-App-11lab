@@ -23,6 +23,8 @@ sys.path.insert(0, os.path.dirname(HERE))
 from ab_eval import to_pcm16k, tts  # noqa: E402
 
 import dictation  # noqa: E402
+from audio import CHUNK_SIZE, SAMPLE_RATE  # noqa: E402
+from elevenlabs import ElevenLabs  # noqa: E402
 import settings  # noqa: E402
 import text_processing  # noqa: E402
 
@@ -61,17 +63,17 @@ class FakeStream:
 
 def make_app(mode: str, model: str) -> "dictation.DictationApp":
     app = dictation.DictationApp(model=model, mode=mode)
-    app.audio_stream = FakeStream()
+    app.audio.audio_stream = FakeStream()
     return app
 
 
 async def speak(app, pcm: bytes, realtime: bool):
     """Feed pcm through the app's audio callback, like the mic would."""
-    step = dictation.CHUNK_SIZE * 2
+    step = CHUNK_SIZE * 2
     for i in range(0, len(pcm), step):
-        app.audio_callback(pcm[i : i + step], dictation.CHUNK_SIZE, None, None)
+        app.audio.audio_callback(pcm[i : i + step], CHUNK_SIZE, None, None)
         # Live needs real-time pacing, otherwise the 30 s queue drops audio.
-        await asyncio.sleep(dictation.CHUNK_SIZE / dictation.SAMPLE_RATE if realtime else 0)
+        await asyncio.sleep(CHUNK_SIZE / SAMPLE_RATE if realtime else 0)
 
 
 async def settle(app):
@@ -152,12 +154,12 @@ async def checks(model: str):
     app.mode = "batch"
 
     # Bad key: no paste, a notice instead.
-    real = app.elevenlabs
-    app.elevenlabs = dictation.ElevenLabs(api_key="sk_invalid_for_test")
+    real = app.scribe.client
+    app.scribe.client = ElevenLabs(api_key="sk_invalid_for_test")
     before, notices_before = len(pasted), len(notices)
     await one(app, short_pcm)
     print(f"  bad key         -> pasted {len(pasted) - before} (want 0), notices {notices[notices_before:]}")
-    app.elevenlabs = real
+    app.scribe.client = real
 
     print(f"  still recording -> {app.is_recording} (want False)")
 
@@ -200,7 +202,7 @@ async def long_live(model: str):
     """A recording long enough for Scribe to commit on its own (about every 35 s)."""
     print("\n=== long live recording ===")
     join_checks()
-    gap = bytes(int(dictation.SAMPLE_RATE * 0.6) * 2)
+    gap = bytes(int(SAMPLE_RATE * 0.6) * 2)
     pcm = gap.join(tts(s) for s in LONG_SENTENCES * 2)
     print(f"  audio {len(pcm) / 32000:.0f}s, feeding in real time...")
     app = make_app("live", model)
