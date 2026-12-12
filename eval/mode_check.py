@@ -1,6 +1,6 @@
 """Compare live and batch mode through the real DictationApp code, without a mic.
 
-TTS audio is fed into the app's own audio callback, then the app's own
+TTS audio is fed into the app's own session queue, then the app's own
 start/stop code runs. Nothing is pasted (paste is captured) and no hotkey is
 registered, so it is safe to run while the real app is running.
 
@@ -22,11 +22,13 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 from ab_eval import to_pcm16k, tts  # noqa: E402
 
-import dictation  # noqa: E402
+from app import DictationApp  # noqa: E402
 from audio import CHUNK_SIZE, SAMPLE_RATE  # noqa: E402
 from elevenlabs import ElevenLabs  # noqa: E402
-import settings  # noqa: E402
+from settings import MODEL_PROFILES  # noqa: E402
 import text_processing  # noqa: E402
+from transcription import Scribe  # noqa: E402
+from unittest.mock import Mock  # noqa: E402
 
 SENTENCES = [
     "嗯，我待會要用 Claude Code 改一下這個腳本，呃，然後 omarchy 上面的 Hyprland 設定待會再改。",
@@ -37,42 +39,25 @@ SENTENCES = [
 
 pasted: list[str] = []
 notices: list[str] = []
-dictation.paste_text = pasted.append
-dictation.play_sound = lambda *a, **k: None
-dictation.show_overlay_notice = notices.append
 text_processing.TRANSCRIPT_DEBUG_LOG = False
 
 
-class FakeStream:
-    """Stands in for the microphone stream."""
-
-    active = False
-
-    def is_active(self):
-        return self.active
-
-    def start_stream(self):
-        self.active = True
-
-    def stop_stream(self):
-        self.active = False
-
-    def close(self):
-        pass
-
-
-def make_app(mode: str, model: str) -> "dictation.DictationApp":
-    app = dictation.DictationApp(model=model, mode=mode)
-    app.audio.audio_stream = FakeStream()
-    return app
+def make_app(mode: str, model: str) -> DictationApp:
+    return DictationApp(
+        model=model, mode=mode, chinese="tw", audio=Mock(),
+        feedback=Mock(notice=notices.append), paste=pasted.append,
+        scribe=Scribe(MODEL_PROFILES[model]),
+    )
 
 
 async def speak(app, pcm: bytes, realtime: bool):
-    """Feed pcm through the app's audio callback, like the mic would."""
+    """Feed the same session queue used by the PortAudio callback."""
     step = CHUNK_SIZE * 2
     for i in range(0, len(pcm), step):
-        app.audio.audio_callback(pcm[i : i + step], CHUNK_SIZE, None, None)
-        # Live needs real-time pacing, otherwise the 30 s queue drops audio.
+        session = app.active
+        if session is None:
+            break
+        session.capture(pcm[i:i + step])
         await asyncio.sleep(CHUNK_SIZE / SAMPLE_RATE if realtime else 0)
 
 
@@ -224,12 +209,11 @@ async def long_live(model: str):
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wav", help="use your own recording instead of TTS")
-    ap.add_argument("--model", default="v3", choices=sorted(settings.MODEL_PROFILES))
+    ap.add_argument("--model", default="v3", choices=sorted(MODEL_PROFILES))
     ap.add_argument("--checks", action="store_true", help="also run the edge-case checks")
     ap.add_argument("--long", action="store_true", help="only run the long live recording check")
     args = ap.parse_args()
 
-    dictation.event_loop = asyncio.get_running_loop()
     if args.long:
         await long_live(args.model)
         return

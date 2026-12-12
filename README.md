@@ -1,8 +1,8 @@
-# Dictation App - ElevenLabs Scribe v2 Realtime
+# Dictation App - ElevenLabs Scribe for macOS
 
 > **⚠️ macOS Only**: This app is designed and tested exclusively for macOS. It uses macOS-specific APIs (QuickMacHotKey, NSApplication, PyObjC) and will not work on Windows or Linux.
 
-A real-time dictation tool that transcribes your speech as you speak using ElevenLabs Scribe v2 Realtime API.
+Dictate with Scribe v3 Live or batch, with v2 available as a fallback.
 
 ## Features
 
@@ -12,8 +12,7 @@ A real-time dictation tool that transcribes your speech as you speak using Eleve
 - **Floating status indicator**: Small on-screen dot shows recording (red) / finalizing (orange) state
 - **Live preview**: The dot expands into a capsule showing partial transcripts as you speak (wraps up to 4 lines), already converted to Traditional Chinese
 - **Auto-paste**: Transcribed text is automatically pasted at your cursor position
-- **Low latency**: ~150ms transcription delay using Scribe v2 Realtime
-- **Model-native punctuation**: Scribe v2 Realtime returns punctuated transcripts directly
+- **Model-native punctuation**: Scribe returns punctuated transcripts directly
 - **Sound feedback**: Audio cues when recording starts/stops
 - **Clipboard preservation**: Your clipboard contents are restored after pasting
 
@@ -190,7 +189,7 @@ The microphone in use is printed in the log at the first recording (`🎤 Microp
 
 ### Hotkey Customization
 
-The app uses Cmd+Option+Control+D by default. To change it, edit the `@quickHotKey` decorator in `dictation.py`:
+The app uses Cmd+Option+Control+D by default. To change it, edit the `@quickHotKey` decorator in `hotkeys.py`:
 
 ```python
 @quickHotKey(
@@ -264,17 +263,19 @@ If you see characters like `[8706;7u` in your terminal when pressing the hotkey,
 6. Restores your previous clipboard contents
 
 ### Session Management
-- Uses unique session IDs to prevent race conditions
-- Async cleanup allows immediate restart without waiting
-- Protects against audio stream pollution from abandoned sessions
-- Thread-safe start/stop operations with `asyncio.Lock`
+
+Starting a recording takes a snapshot of the mode, vocabulary and spelling rules. You can start the next recording while the previous one finishes; results are pasted in recording order, even across mode switches.
+
+### Offline checks
+
+Run `uv run python -m unittest discover -s tests -p test_recording.py` without a microphone, hotkey registration or API calls. The real Scribe comparisons in `eval/mode_check.py` use your API quota.
 
 ## Architecture
 
 - **Hotkey interception**: QuickMacHotKey for global hotkey detection and consumption
 - **Audio capture**: PyAudio for real-time microphone recording (16kHz PCM)
-- **Transcription**: ElevenLabs Scribe v2 Realtime WebSocket API
-- **Punctuation**: Provided directly by ElevenLabs Scribe v2 Realtime
+- **Transcription**: Scribe Live over WebSocket or one batch upload on stop
+- **Punctuation**: Scribe output with local mixed-language cleanup
 - **Text insertion**: Clipboard paste via `pyperclip` + `pynput` (Cmd+V simulation)
 - **Async I/O**: `asyncio` for concurrent audio streaming and transcription
 - **Event loop**: NSApplication event loop with asyncio running in separate thread
