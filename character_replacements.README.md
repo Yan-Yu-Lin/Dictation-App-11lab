@@ -2,6 +2,8 @@
 
 `character_replacements.json` contains literal text replacements that run after OpenCC conversion.
 
+Save changes before starting the next recording. Live preview and the final paste use the same rules throughout a recording, even if you edit the file while speaking. If the file is missing or invalid, the last valid rules stay in use. Save `{}` to return to the built-in defaults.
+
 Add entries as JSON key/value pairs:
 
 ```json

@@ -14,3 +14,6 @@ wheels/
 
 # Environment variables
 .env
+
+# Personal vocabulary is synced directly to the gateway, not via Git.
+/keyterm_library.json

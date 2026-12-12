@@ -70,6 +70,7 @@ from pynput.keyboard import Controller, Key
 from PyObjCTools import AppHelper, MachSignals
 
 import media_duck
+from vocabulary import parse_keyterms, parse_library
 
 # QuickMacHotKey for global hotkey interception (blocks keypress from reaching other apps)
 from quickmachotkey import mask, quickHotKey
@@ -104,13 +105,12 @@ TRANSCRIPT_DEBUG_LOG = os.getenv("DICTATION_TRANSCRIPT_DEBUG", "1") != "0"
 CHARACTER_REPLACEMENTS_PATH = os.path.join(
     os.path.dirname(__file__), "character_replacements.json"
 )
+type ReplacementItems = list[tuple[str, str]]
 DEFAULT_CHARACTER_REPLACEMENTS = {
     "纔": "才",
 }
 KEYTERMS_PATH = os.path.join(os.path.dirname(__file__), "keyterms.json")
-# Realtime keyterm limits (ElevenLabs docs): max 50 terms, 1000 chars total.
-KEYTERMS_MAX_COUNT = 50
-KEYTERMS_MAX_TOTAL_CHARS = 1000
+LIBRARY_PATH = os.path.join(os.path.dirname(__file__), "keyterm_library.json")
 
 # Model profiles, picked with --model.
 #   v2: the original setup, kept unchanged as a fallback.
@@ -874,10 +874,17 @@ class DictationApp:
             self.chinese_converter = opencc.OpenCC(self.profile["opencc_config"])
         else:
             self.chinese_converter = opencc.OpenCC("t2s")
-        self.character_replacement_items = self._load_character_replacements()
-        self.keyterms: list[str] = []
-        if self.profile["use_keyterms"]:
-            self.keyterms = self._load_keyterms()
+        self._replacement_source: Optional[str] = None
+        self.character_replacement_items = list(DEFAULT_CHARACTER_REPLACEMENTS.items())
+        self._load_character_replacements()
+        self._keyterms_source: Optional[str] = None
+        self._keyterms_by_mode: dict[str, list[str]] = {"live": [], "batch": []}
+        self.keyterms = self._load_keyterms(self.mode)
+        self._library_source: Optional[str] = None
+        self._library: list[str] = []
+        self._pending_libraries: dict[int, list[str]] = {}
+        if self.profile["model_id"] == "scribe_v3_live":
+            self._load_library()
 
         # Initialize ElevenLabs client
         elevenlabs_key = os.getenv("ELEVENLABS_API_KEY")
@@ -984,76 +991,83 @@ class DictationApp:
         except Exception as e:
             print(f"⚠️  Error stopping audio stream: {e}")
 
-    def _load_character_replacements(self) -> list[tuple[str, str]]:
-        """Load literal character replacements, longest source first."""
-        replacements = dict(DEFAULT_CHARACTER_REPLACEMENTS)
-
+    def _load_character_replacements(self) -> None:
+        """Publish a fresh list only after validating the entire file."""
         try:
             with open(CHARACTER_REPLACEMENTS_PATH, "r", encoding="utf-8") as file:
-                loaded = json.load(file)
-
+                content = file.read()
+            if content == self._replacement_source:
+                return
+            loaded = json.loads(content)
             if not isinstance(loaded, dict):
                 raise ValueError("top-level JSON value must be an object")
 
+            replacements = dict(DEFAULT_CHARACTER_REPLACEMENTS)
             for source, target in loaded.items():
                 if not isinstance(source, str) or not isinstance(target, str):
                     raise ValueError("all replacement keys and values must be strings")
                 if not source:
                     raise ValueError("replacement keys cannot be empty strings")
                 replacements[source] = target
-        except FileNotFoundError:
+        except (OSError, ValueError) as e:
             print(
-                "⚠️  character_replacements.json not found; using built-in replacements"
+                f"Failed to load character_replacements.json ({e}); "
+                f"keeping {len(self.character_replacement_items)} replacements"
             )
-        except (OSError, json.JSONDecodeError, ValueError) as e:
-            print(
-                f"⚠️  Failed to load character_replacements.json ({e}); "
-                "using built-in replacements"
-            )
-            replacements = dict(DEFAULT_CHARACTER_REPLACEMENTS)
+            return
 
-        replacement_items = sorted(
+        self.character_replacement_items = sorted(
             replacements.items(), key=lambda item: len(item[0]), reverse=True
         )
-        print(f"🔤 Character replacements loaded: {len(replacement_items)}")
-        return replacement_items
+        self._replacement_source = content
+        print(f"🔤 Character replacements loaded: {len(self.character_replacement_items)}")
 
-    def _load_keyterms(self) -> list[str]:
-        """Load keyterms.json (a JSON list of strings) within realtime limits."""
+    def _load_keyterms(self, mode: str) -> list[str]:
+        """Keep both selections so a mode switch during a bad save stays valid."""
+        previous = self._keyterms_by_mode[mode]
+        if not self.profile["use_keyterms"]:
+            return previous
         try:
             with open(KEYTERMS_PATH, "r", encoding="utf-8") as file:
-                loaded = json.load(file)
-            if not isinstance(loaded, list) or not all(
-                isinstance(term, str) for term in loaded
-            ):
-                raise ValueError("keyterms.json must be a JSON list of strings")
+                content = file.read()
+            if content == self._keyterms_source:
+                return previous
+            selections = parse_keyterms(content)
         except (OSError, ValueError) as e:
-            print(f"Failed to load keyterms.json ({e}); keeping {len(self.keyterms)} terms")
-            return self.keyterms
+            print(
+                f"Failed to load keyterms.json ({e}); "
+                f"keeping {len(previous)} {mode} terms"
+            )
+            return previous
 
-        terms: list[str] = []
-        total_chars = 0
-        for term in (t.strip() for t in loaded):
-            if not term or term in terms:
-                continue
-            if (
-                len(terms) >= KEYTERMS_MAX_COUNT
-                or total_chars + len(term) > KEYTERMS_MAX_TOTAL_CHARS
-            ):
+        self._keyterms_by_mode = selections
+        self._keyterms_source = content
+        print(
+            f"Keyterms loaded: live: {len(selections['live'])} "
+            f"({sum(map(len, selections['live']))} chars), batch: {len(selections['batch'])}"
+        )
+        return selections[mode]
+
+    def _load_library(self) -> None:
+        """Optional local vocabulary. Only an explicit [] clears the last good list."""
+        try:
+            with open(LIBRARY_PATH, encoding="utf-8") as file:
+                content = file.read()
+            if content == self._library_source:
+                return
+            self._library = parse_library(content)
+        except (OSError, ValueError) as e:
+            if self._library_source is not None or not isinstance(e, FileNotFoundError):
                 print(
-                    f"⚠️  keyterms.json over the realtime limit "
-                    f"({KEYTERMS_MAX_COUNT} terms / {KEYTERMS_MAX_TOTAL_CHARS} chars); "
-                    f"ignoring from '{term}' on"
+                    f"Failed to load keyterm_library.json ({e}); "
+                    f"keeping {len(self._library)} terms"
                 )
-                break
-            terms.append(term)
-            total_chars += len(term)
+            return
+        self._library_source = content
+        print(f"Keyterm library loaded: {len(self._library)} terms")
 
-        if terms != self.keyterms:
-            print(f"🎯 Keyterms loaded: {len(terms)} ({total_chars} chars)")
-        return terms
-
-    def apply_character_replacements(self, text: str) -> str:
+    @staticmethod
+    def apply_character_replacements(text: str, replacements: ReplacementItems) -> str:
         """Apply literal character replacements using longest match first.
 
         Prints a before/after log when any replacement actually fires, listing
@@ -1061,7 +1075,7 @@ class DictationApp:
         """
         original = text
         applied: list[str] = []
-        for source, target in self.character_replacement_items:
+        for source, target in replacements:
             if source in text:
                 count = text.count(source)
                 applied.append(f"{source}→{target} (×{count})")
@@ -1154,12 +1168,17 @@ class DictationApp:
             self.session_peak_audio[current_session] = 0
             self.session_rms_sum[current_session] = 0.0
 
-            # Fix both the mode and the vocabulary for this recording.
-            if self.profile["use_keyterms"]:
-                self.keyterms = self._load_keyterms()
-            batch = self.mode == "batch"
+            # Freeze settings until stop; background jobs retain this list by reference.
+            mode = self.mode
+            self._load_character_replacements()
+            self.keyterms = self._load_keyterms(mode)
+            batch = mode == "batch"
             if batch:
                 self.batch_sessions[current_session] = self.keyterms
+            elif self.profile["model_id"] == "scribe_v3_live":
+                self._load_library()
+                if self._library:
+                    self._pending_libraries[current_session] = self._library
 
             # Create a NEW queue for this session (isolates from previous sessions).
             # Batch keeps the whole recording, so its queue has no size limit.
@@ -1200,6 +1219,7 @@ class DictationApp:
                     self.audio_queue_session_id = None
                 self.commit_events.pop(current_session, None)
                 self.batch_sessions.pop(current_session, None)
+                self._pending_libraries.pop(current_session, None)
             return
 
         if batch:
@@ -1292,6 +1312,7 @@ class DictationApp:
             self.commit_events.pop(current_session, None)
             self.connect_tasks.pop(current_session, None)
             self.registered_connection_sessions.discard(current_session)
+            self._pending_libraries.pop(current_session, None)
             return
         except Exception as e:
             print(f"❌ Error connecting to ElevenLabs: {e}")
@@ -1310,6 +1331,27 @@ class DictationApp:
             self.commit_events.pop(current_session, None)
             self.connect_tasks.pop(current_session, None)
             self.registered_connection_sessions.discard(current_session)
+            self._pending_libraries.pop(current_session, None)
+
+    async def _send_audio(self, connection, session_id: int, pcm: bytes):
+        """The first chunk can come from normal capture or the stop-time flush."""
+        audio = base64.b64encode(pcm).decode("ascii")
+        library = self._pending_libraries.pop(session_id, None)
+        if not library:
+            await connection.send({"audio_base_64": audio, "sample_rate": SAMPLE_RATE})
+            return
+        # SDK 2.45 drops unknown fields. Send this frame directly; repeating
+        # keyterm_library on a subsequent frame would close the connection.
+        frame = {
+            "message_type": "input_audio_chunk",
+            "audio_base_64": audio,
+            "sample_rate": SAMPLE_RATE,
+            "commit": False,
+            "keyterm_library": library,
+        }
+        await connection.websocket.send(
+            json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+        )
 
     async def send_audio_chunks(self, connection, audio_queue: Queue, session_id: int):
         """Send audio chunks from the queue to ElevenLabs for one session."""
@@ -1335,13 +1377,7 @@ class DictationApp:
                         await asyncio.sleep(0.01)
                         continue
 
-                    # Convert audio to base64
-                    audio_base64 = base64.b64encode(audio_data).decode("utf-8")
-
-                    # Send to ElevenLabs
-                    await connection.send(
-                        {"audio_base_64": audio_base64, "sample_rate": SAMPLE_RATE}
-                    )
+                    await self._send_audio(connection, session_id, audio_data)
                     chunk_count = self.sender_chunk_counts.get(session_id, 0) + 1
                     self.sender_chunk_counts[session_id] = chunk_count
                     chunk_peak, chunk_rms = pcm16_level(audio_data)
@@ -1440,7 +1476,10 @@ class DictationApp:
             if current_session in self.batch_sessions:
                 self.batch_tail = asyncio.create_task(
                     self._finish_batch_session(
-                        old_audio_queue, current_session, self.batch_tail
+                        old_audio_queue,
+                        current_session,
+                        self.character_replacement_items,
+                        self.batch_tail,
                     )
                 )
                 return
@@ -1451,6 +1490,7 @@ class DictationApp:
                     old_connection,
                     old_audio_queue,
                     current_session,
+                    self.character_replacement_items,
                     old_connect_task,
                 )
             )
@@ -1472,10 +1512,7 @@ class DictationApp:
             except Empty:
                 break
 
-            audio_base64 = base64.b64encode(audio_data).decode("utf-8")
-            await connection.send(
-                {"audio_base_64": audio_base64, "sample_rate": SAMPLE_RATE}
-            )
+            await self._send_audio(connection, session_to_cleanup, audio_data)
             flushed += 1
             self.sender_chunk_counts[session_to_cleanup] = (
                 self.sender_chunk_counts.get(session_to_cleanup, 0) + 1
@@ -1491,6 +1528,7 @@ class DictationApp:
         connection,
         audio_queue: Optional[Queue],
         session_to_cleanup: int,
+        replacements: ReplacementItems,
         connect_task: Optional[asyncio.Task] = None,
     ):
         """Clean up a session's resources in the background"""
@@ -1546,7 +1584,7 @@ class DictationApp:
 
             # Paste the whole recording in one go: the pieces Scribe committed
             # on its own while you were still talking, plus the final piece.
-            self._paste_held_segments(session_to_cleanup)
+            self._paste_held_segments(session_to_cleanup, replacements)
 
             if connection:
                 try:
@@ -1555,7 +1593,7 @@ class DictationApp:
                     print(f"⚠️  Error closing connection: {e}")
                 # A final piece that came in late (after the wait above timed
                 # out) is still pasted instead of being thrown away.
-                self._paste_held_segments(session_to_cleanup)
+                self._paste_held_segments(session_to_cleanup, replacements)
 
             print("✅ Transcription complete!\n")
         except Exception as e:
@@ -1566,7 +1604,7 @@ class DictationApp:
             if self.cleanup_task is asyncio.current_task():
                 self.cleanup_task = None
 
-    def _paste_held_segments(self, session_id: int):
+    def _paste_held_segments(self, session_id: int, replacements: ReplacementItems):
         """Paste everything a live session has committed so far, as one text."""
         segments = self.live_segments.pop(session_id, [])
         if not segments:
@@ -1574,7 +1612,9 @@ class DictationApp:
         if len(segments) > 1:
             print(f"🧩 Joining {len(segments)} pieces (session {session_id})")
         paste_task = asyncio.create_task(
-            self._process_final_transcript(join_live_segments(segments), session_id)
+            self._process_final_transcript(
+                join_live_segments(segments), session_id, replacements
+            )
         )
         self.paste_tasks.add(paste_task)
         paste_task.add_done_callback(self.paste_tasks.discard)
@@ -1588,6 +1628,7 @@ class DictationApp:
         self.registered_connection_sessions.discard(session_id)
         self.session_started_sessions.discard(session_id)
         self.batch_sessions.pop(session_id, None)
+        self._pending_libraries.pop(session_id, None)
         self.live_segments.pop(session_id, None)
         self.audio_callback_counts.pop(session_id, None)
         self.audio_drop_counts.pop(session_id, None)
@@ -1657,6 +1698,7 @@ class DictationApp:
         self,
         audio_queue: Optional[Queue],
         session_id: int,
+        replacements: ReplacementItems,
         previous: Optional[asyncio.Task] = None,
     ):
         """Batch mode: send the whole recording in one request, then paste."""
@@ -1697,14 +1739,16 @@ class DictationApp:
                 return
             if text:
                 log_transcript_stage(session_id, "event.batch", text)
-                await self._process_final_transcript(text, session_id)
+                await self._process_final_transcript(text, session_id, replacements)
             else:
                 print("🧹 Suppressed empty/no-speech transcript")
             print("✅ Transcription complete!\n")
         except Exception as e:
             print(f"⚠️  Error during batch transcription (session {session_id}): {e}")
 
-    async def _process_final_transcript(self, text: str, session_id: int):
+    async def _process_final_transcript(
+        self, text: str, session_id: int, replacements: ReplacementItems
+    ):
         """Process final transcript: convert characters, clean artifacts, paste."""
         async with self.paste_lock:
             log_transcript_stage(session_id, "input.committed", text)
@@ -1714,7 +1758,9 @@ class DictationApp:
             log_transcript_stage(session_id, "after.opencc", converted_text)
 
             # Step 2: User-configurable literal replacements after OpenCC.
-            converted_text = self.apply_character_replacements(converted_text)
+            converted_text = self.apply_character_replacements(
+                converted_text, replacements
+            )
             log_transcript_stage(
                 session_id, "after.character_replacements", converted_text
             )

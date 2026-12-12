@@ -101,6 +101,13 @@ uv run dictation.py --mode batch
 
 With Scribe v3, edit `keyterms.json` (a JSON list of strings) and save. Both modes pick up changes at the start of the next recording, without a restart. If the file is missing or invalid, the last valid list stays in use. Save `[]` to clear it.
 
+Put important terms first. After trimming whitespace and removing blanks and duplicates, each mode takes the terms that fit in file order, skipping those that don't:
+
+- **Live**: up to 100 terms and 1,000 characters total.
+- **Batch**: up to 1,000 terms, each at most 50 characters and 5 words.
+
+These are the [Scribe keyterm prompting limits](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/batch/keyterm-prompting). Extra terms do not go into a separate keyterm library.
+
 Both modes use the same OpenCC conversion, replacements and clean-up. Compare them on the same audio without a microphone:
 
 ```bash
@@ -108,6 +115,19 @@ uv run python eval/mode_check.py                # TTS sentences
 uv run python eval/mode_check.py --wav my.m4a   # your own recording
 uv run python eval/mode_check.py --long         # ~100 s live recording: one paste, at stop
 ```
+
+### Personal vocabulary and phone sync
+
+For **Scribe v3 Live** only, create `keyterm_library.json` next to `keyterms.json`, e.g. `["PyObjC", "CoreAudio"]`. Add up to 10,000 terms, 50 characters per term and 2 MB of UTF-8 text total. Each recording sends the library to ElevenLabs with the first audio chunk. It is not a local-only dictionary. A session using both features incurs the keyterm surcharge once. Save `[]` to disable it. The file stays out of Git.
+
+On Arthur's Mac, edit these two files only on the Mac. The optional LaunchAgent `dev.arthurlin.dictation.sync-vocabulary` sends the validated lists to the `arthur-pixel` gateway profile over SSH (`jason-ts`) on save. It checks for unsent changes again every five minutes. No audio, credentials or character replacements are synced. Missing or invalid files block publication, leaving the last good snapshot on the phone gateway.
+
+```bash
+.venv/bin/python3 sync_vocabulary.py --install  # install or refresh the LaunchAgent
+.venv/bin/python3 sync_vocabulary.py --force    # resend even if the local digest matches
+```
+
+The gateway must map `vocabulary_files.arthur-pixel` to `/srv/dictate-gw/vocabulary/arthur-pixel.json`. Its parent directory must be writable by `jason` with group `dictate-gw` and mode `2750` so new snapshots are readable by the service.
 
 ### Quieting music while you dictate
 
