@@ -118,7 +118,15 @@ uv run python eval/mode_check.py --long         # ~100 s live recording: one pas
 
 ### Personal vocabulary and phone sync
 
-For **Scribe v3 Live** only, create `keyterm_library.json` next to `keyterms.json`, e.g. `["PyObjC", "CoreAudio"]`. Add up to 10,000 terms, 50 characters per term and 2 MB of UTF-8 text total. Each recording sends the library to ElevenLabs with the first audio chunk. It is not a local-only dictionary. A session using both features incurs the keyterm surcharge once. Save `[]` to disable it. The file stays out of Git.
+For **Scribe v3 Live** only, create `keyterm_library.json` next to `keyterms.json`. Keep full names in their preferred Traditional spelling:
+
+```json
+{"terms": ["PyObjC", "CoreAudio"], "names": ["葉小雲", "沈于安"]}
+```
+
+Both files send Chinese prompts in Simplified Chinese. In Traditional output, a complete name match uses the spelling under `names` on both Mac and phone. If two names simplify to the same string, normal conversion applies instead. There is no fuzzy correction. A plain array is for general terms without spelling overrides.
+
+The library allows 10,000 distinct prompts, 50 characters per term and 2 MB of UTF-8 text total. Each Live recording sends the library (including the names) to ElevenLabs with the first audio chunk. It is not a local-only dictionary. A session using both features incurs the keyterm surcharge once. Save `[]` to disable it. The file stays out of Git.
 
 On Arthur's Mac, edit these two files only on the Mac. The optional LaunchAgent `dev.arthurlin.dictation.sync-vocabulary` sends the validated lists to the `arthur-pixel` gateway profile over SSH (`jason-ts`) on save. It checks for unsent changes again every five minutes. No audio, credentials or character replacements are synced. Missing or invalid files block publication, leaving the last good snapshot on the phone gateway.
 

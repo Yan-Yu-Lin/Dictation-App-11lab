@@ -11,12 +11,13 @@ from unittest.mock import AsyncMock, Mock, patch
 # mode_check disables hotkey registration, sound effects and real pastes.
 from mode_check import dictation as app, make_app
 from elevenlabs.realtime import scribe
+from name_spelling import NameSpellings
 from vocabulary import parse_keyterms, parse_library
 
 
 class VocabularyTests(unittest.TestCase):
     def test_capacity_and_order(self):
-        terms = [f"詞{i:04}" for i in range(1001)]
+        terms = [f"词{i:04}" for i in range(1001)]
         selected = parse_keyterms(json.dumps(["", " 詞0000 ", *terms]))
         self.assertEqual(selected["live"], terms[:100])
         self.assertEqual(selected["batch"], terms[:1000])
@@ -25,9 +26,17 @@ class VocabularyTests(unittest.TestCase):
         selected = parse_keyterms(json.dumps(["a" * 51, "a" * 50, "a b c d e f", "a b c d e"]))
         self.assertEqual(selected["batch"], ["a" * 50, "a b c d e"])
 
+    def test_spellings(self):
+        lib = parse_library(json.dumps({"terms": ["資料庫", "API"],
+                                        "names": ["葉小", "葉小雲", "王髮", "王發"]}))
+        self.assertEqual(lib.prompts, ["资料库", "API", "叶小", "叶小云", "王发"])
+        names = NameSpellings(lib.spellings)
+        self.assertEqual(names.convert("叶小云和叶小，王发，叶晓云", str.upper),
+                         "葉小雲和葉小，王发，叶晓云")
+
     def test_library_limits(self):
         terms = [str(i).zfill(50) for i in range(10_000)]
-        self.assertEqual(parse_library(json.dumps(terms)), terms)
+        self.assertEqual(parse_library(json.dumps(terms)).prompts, terms)
         for invalid in ([*terms, "extra"], ["字" * 51], [1], {}, ["\ud800"]):
             with self.assertRaises(ValueError):
                 parse_library(json.dumps(invalid))
@@ -64,12 +73,12 @@ class FirstChunkTests(unittest.IsolatedAsyncioTestCase):
     async def test_hot_reload_and_stop_before_sender_runs(self):
         client = make_app("live", "v3")
         first = await self.capture(client)
-        self.assertEqual(first["keyterm_library"], ["原詞"])
+        self.assertEqual(first["keyterm_library"], ["原词"])
         self.library.write_text('["新詞"]')
         first = await self.capture(client, flush=True)
-        self.assertEqual(first["keyterm_library"], ["新詞"])
+        self.assertEqual(first["keyterm_library"], ["新词"])
         self.library.write_text('[')
-        self.assertEqual((await self.capture(client))["keyterm_library"], ["新詞"])
+        self.assertEqual((await self.capture(client))["keyterm_library"], ["新词"])
         self.library.write_text('[]')
         self.assertNotIn("keyterm_library", await self.capture(client))
 

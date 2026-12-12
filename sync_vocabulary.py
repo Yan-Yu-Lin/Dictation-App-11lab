@@ -33,8 +33,9 @@ mv -fT "$tmp" arthur-pixel.json
 
 def payload() -> bytes:
     terms = parse_keyterms(KEYTERMS.read_text(encoding="utf-8"))
-    terms["keyterm_library"] = parse_library(LIBRARY.read_text(encoding="utf-8"))
-    return json.dumps(terms, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    library = parse_library(LIBRARY.read_text(encoding="utf-8"))
+    snapshot = {**terms, "keyterm_library": library.prompts, "name_spellings": library.spellings}
+    return json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def sync(force: bool) -> None:

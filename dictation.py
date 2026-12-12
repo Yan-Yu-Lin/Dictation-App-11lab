@@ -25,7 +25,7 @@ import time
 import unicodedata
 import urllib.parse
 from queue import Empty, Full, Queue
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import objc
 import opencc
@@ -70,6 +70,7 @@ from pynput.keyboard import Controller, Key
 from PyObjCTools import AppHelper, MachSignals
 
 import media_duck
+from name_spelling import NameSpellings
 from vocabulary import parse_keyterms, parse_library
 
 # QuickMacHotKey for global hotkey interception (blocks keypress from reaching other apps)
@@ -106,6 +107,13 @@ CHARACTER_REPLACEMENTS_PATH = os.path.join(
     os.path.dirname(__file__), "character_replacements.json"
 )
 type ReplacementItems = list[tuple[str, str]]
+
+
+class TextRules(NamedTuple):
+    replacements: ReplacementItems
+    names: NameSpellings
+
+
 DEFAULT_CHARACTER_REPLACEMENTS = {
     "纔": "才",
 }
@@ -882,6 +890,7 @@ class DictationApp:
         self.keyterms = self._load_keyterms(self.mode)
         self._library_source: Optional[str] = None
         self._library: list[str] = []
+        self._names = NameSpellings({})
         self._pending_libraries: dict[int, list[str]] = {}
         if self.profile["model_id"] == "scribe_v3_live":
             self._load_library()
@@ -1055,7 +1064,7 @@ class DictationApp:
                 content = file.read()
             if content == self._library_source:
                 return
-            self._library = parse_library(content)
+            library = parse_library(content)
         except (OSError, ValueError) as e:
             if self._library_source is not None or not isinstance(e, FileNotFoundError):
                 print(
@@ -1064,6 +1073,9 @@ class DictationApp:
                 )
             return
         self._library_source = content
+        self._library = library.prompts
+        if self.chinese_variant == "tw":
+            self._names = NameSpellings(library.spellings)
         print(f"Keyterm library loaded: {len(self._library)} terms")
 
     @staticmethod
@@ -1173,12 +1185,12 @@ class DictationApp:
             self._load_character_replacements()
             self.keyterms = self._load_keyterms(mode)
             batch = mode == "batch"
+            if self.profile["model_id"] == "scribe_v3_live":
+                self._load_library()
             if batch:
                 self.batch_sessions[current_session] = self.keyterms
-            elif self.profile["model_id"] == "scribe_v3_live":
-                self._load_library()
-                if self._library:
-                    self._pending_libraries[current_session] = self._library
+            elif self._library:
+                self._pending_libraries[current_session] = self._library
 
             # Create a NEW queue for this session (isolates from previous sessions).
             # Batch keeps the whole recording, so its queue has no size limit.
@@ -1478,7 +1490,7 @@ class DictationApp:
                     self._finish_batch_session(
                         old_audio_queue,
                         current_session,
-                        self.character_replacement_items,
+                        TextRules(self.character_replacement_items, self._names),
                         self.batch_tail,
                     )
                 )
@@ -1490,7 +1502,7 @@ class DictationApp:
                     old_connection,
                     old_audio_queue,
                     current_session,
-                    self.character_replacement_items,
+                    TextRules(self.character_replacement_items, self._names),
                     old_connect_task,
                 )
             )
@@ -1528,7 +1540,7 @@ class DictationApp:
         connection,
         audio_queue: Optional[Queue],
         session_to_cleanup: int,
-        replacements: ReplacementItems,
+        rules: TextRules,
         connect_task: Optional[asyncio.Task] = None,
     ):
         """Clean up a session's resources in the background"""
@@ -1584,7 +1596,7 @@ class DictationApp:
 
             # Paste the whole recording in one go: the pieces Scribe committed
             # on its own while you were still talking, plus the final piece.
-            self._paste_held_segments(session_to_cleanup, replacements)
+            self._paste_held_segments(session_to_cleanup, rules)
 
             if connection:
                 try:
@@ -1593,7 +1605,7 @@ class DictationApp:
                     print(f"⚠️  Error closing connection: {e}")
                 # A final piece that came in late (after the wait above timed
                 # out) is still pasted instead of being thrown away.
-                self._paste_held_segments(session_to_cleanup, replacements)
+                self._paste_held_segments(session_to_cleanup, rules)
 
             print("✅ Transcription complete!\n")
         except Exception as e:
@@ -1604,7 +1616,7 @@ class DictationApp:
             if self.cleanup_task is asyncio.current_task():
                 self.cleanup_task = None
 
-    def _paste_held_segments(self, session_id: int, replacements: ReplacementItems):
+    def _paste_held_segments(self, session_id: int, rules: TextRules):
         """Paste everything a live session has committed so far, as one text."""
         segments = self.live_segments.pop(session_id, [])
         if not segments:
@@ -1613,7 +1625,7 @@ class DictationApp:
             print(f"🧩 Joining {len(segments)} pieces (session {session_id})")
         paste_task = asyncio.create_task(
             self._process_final_transcript(
-                join_live_segments(segments), session_id, replacements
+                join_live_segments(segments), session_id, rules
             )
         )
         self.paste_tasks.add(paste_task)
@@ -1698,7 +1710,7 @@ class DictationApp:
         self,
         audio_queue: Optional[Queue],
         session_id: int,
-        replacements: ReplacementItems,
+        rules: TextRules,
         previous: Optional[asyncio.Task] = None,
     ):
         """Batch mode: send the whole recording in one request, then paste."""
@@ -1739,7 +1751,7 @@ class DictationApp:
                 return
             if text:
                 log_transcript_stage(session_id, "event.batch", text)
-                await self._process_final_transcript(text, session_id, replacements)
+                await self._process_final_transcript(text, session_id, rules)
             else:
                 print("🧹 Suppressed empty/no-speech transcript")
             print("✅ Transcription complete!\n")
@@ -1747,20 +1759,20 @@ class DictationApp:
             print(f"⚠️  Error during batch transcription (session {session_id}): {e}")
 
     async def _process_final_transcript(
-        self, text: str, session_id: int, replacements: ReplacementItems
+        self, text: str, session_id: int, rules: TextRules
     ):
         """Process final transcript: convert characters, clean artifacts, paste."""
         async with self.paste_lock:
             log_transcript_stage(session_id, "input.committed", text)
 
-            # Step 1: OpenCC conversion (sync, fast)
-            converted_text = self.chinese_converter.convert(text)
-            log_transcript_stage(session_id, "after.opencc", converted_text)
+            # Protect full names from both OpenCC and blanket replacements.
+            def normal(part: str) -> str:
+                converted = self.chinese_converter.convert(part)
+                if part == text:
+                    log_transcript_stage(session_id, "after.opencc", converted)
+                return self.apply_character_replacements(converted, rules.replacements)
 
-            # Step 2: User-configurable literal replacements after OpenCC.
-            converted_text = self.apply_character_replacements(
-                converted_text, replacements
-            )
+            converted_text = rules.names.convert(text, normal)
             log_transcript_stage(
                 session_id, "after.character_replacements", converted_text
             )
@@ -1862,9 +1874,13 @@ class DictationApp:
             held = self.live_segments.get(session_id)
             if held:
                 new_text = join_live_segments([*held, new_text])
-            preview_text = self.chinese_converter.convert(new_text)
-            for source, target in self.character_replacement_items:
-                preview_text = preview_text.replace(source, target)
+            def normal(part: str) -> str:
+                converted = self.chinese_converter.convert(part)
+                for source, target in self.character_replacement_items:
+                    converted = converted.replace(source, target)
+                return converted
+
+            preview_text = self._names.convert(new_text, normal)
             preview_text = normalize_mixed_punctuation(remove_em_dashes(preview_text))
         except Exception:
             preview_text = new_text
