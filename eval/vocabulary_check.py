@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 # mode_check disables hotkey registration, sound effects and real pastes.
 from mode_check import dictation as app, make_app
 from elevenlabs.realtime import scribe
+import settings
 from name_spelling import NameSpellings
 from vocabulary import parse_keyterms, parse_library
 
@@ -47,7 +48,7 @@ class FirstChunkTests(unittest.IsolatedAsyncioTestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.library = root / "keyterm_library.json"
         self.library.write_text('[" 原詞 ", "原詞"]')
-        self.enterContext(patch.object(app, "LIBRARY_PATH", self.library))
+        self.enterContext(patch.object(settings, "LIBRARY_PATH", self.library))
         self.enterContext(patch.object(app.pyaudio, "PyAudio", Mock()))
         self.enterContext(patch.object(app.DictationApp, "_ensure_audio_stream", lambda _: None))
         self.enterContext(patch.object(app, "FINAL_TRANSCRIPT_TIMEOUT_SECONDS", 0.001))

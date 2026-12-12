@@ -29,6 +29,8 @@ quickmachotkey.quickHotKey = lambda **_: (lambda handler: handler)
 from ab_eval import to_pcm16k, tts  # noqa: E402
 
 import dictation  # noqa: E402
+import settings  # noqa: E402
+import text_processing  # noqa: E402
 
 SENTENCES = [
     "嗯，我待會要用 Claude Code 改一下這個腳本，呃，然後 omarchy 上面的 Hyprland 設定待會再改。",
@@ -42,7 +44,7 @@ notices: list[str] = []
 dictation.paste_text = pasted.append
 dictation.play_sound = lambda *a, **k: None
 dictation.show_overlay_notice = notices.append
-dictation.TRANSCRIPT_DEBUG_LOG = False
+text_processing.TRANSCRIPT_DEBUG_LOG = False
 
 
 class FakeStream:
@@ -204,7 +206,7 @@ def join_checks():
     ]
     bad = 0
     for segments, want in cases:
-        got = dictation.join_live_segments(segments)
+        got = text_processing.join_live_segments(segments)
         if got != want:
             bad += 1
             print(f"  JOIN MISMATCH {segments} -> {got!r}, want {want!r}")
@@ -242,7 +244,7 @@ async def long_live(model: str):
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wav", help="use your own recording instead of TTS")
-    ap.add_argument("--model", default="v3", choices=sorted(dictation.MODEL_PROFILES))
+    ap.add_argument("--model", default="v3", choices=sorted(settings.MODEL_PROFILES))
     ap.add_argument("--checks", action="store_true", help="also run the edge-case checks")
     ap.add_argument("--long", action="store_true", help="only run the long live recording check")
     args = ap.parse_args()

@@ -19,7 +19,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 from ab_eval import tts  # noqa: E402
 
-import dictation  # noqa: E402  (module import only; the app does not start)
+import settings  # noqa: E402
 
 CLIPS = [
     "我待會要用 Claude Code 改一下這個腳本。",
@@ -29,8 +29,8 @@ CLIPS = [
 
 
 async def one(model: str, pcm: bytes) -> str:
-    profile = dictation.MODEL_PROFILES[model]
-    keyterms = json.load(open(dictation.KEYTERMS_PATH)) if profile["use_keyterms"] else []
+    profile = settings.MODEL_PROFILES[model]
+    keyterms = json.load(open(settings.KEYTERMS_PATH)) if profile["use_keyterms"] else []
     client = ElevenLabs(api_key=os.environ["ELEVENLABS_API_KEY"]).speech_to_text.realtime
     original = client._build_websocket_url
     extra = [("no_verbatim", "true")] + [("keyterms", t) for t in keyterms]
@@ -54,9 +54,9 @@ async def one(model: str, pcm: bytes) -> str:
 
 async def main():
     model = sys.argv[1] if len(sys.argv) > 1 else "v3"
-    profile = dictation.MODEL_PROFILES[model]
+    profile = settings.MODEL_PROFILES[model]
     cc = opencc.OpenCC(profile["opencc_config"])
-    reps = sorted(json.load(open(dictation.CHARACTER_REPLACEMENTS_PATH)).items(), key=lambda kv: -len(kv[0]))
+    reps = sorted(json.load(open(settings.CHARACTER_REPLACEMENTS_PATH)).items(), key=lambda kv: -len(kv[0]))
     print(f"model={profile['model_id']} opencc={profile['opencc_config']}")
     for ref in CLIPS:
         raw = await one(model, tts(ref))

@@ -9,7 +9,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-from dictation import normalize_mixed_punctuation as norm  # noqa: E402
+from text_processing import normalize_mixed_punctuation as norm  # noqa: E402
 
 CASES = [
     # (input, expected)

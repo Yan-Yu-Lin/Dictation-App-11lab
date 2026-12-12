@@ -17,20 +17,16 @@ import copy
 import json
 import math
 import os
-import re
 import subprocess
 import sys
 import threading
 import time
-import unicodedata
 import urllib.parse
 from queue import Empty, Full, Queue
-from typing import NamedTuple, Optional
+from typing import Optional
 
 import objc
-import opencc
 import pyaudio
-import pyperclip
 
 # PyObjC imports for NSApplication
 from AppKit import (
@@ -66,12 +62,12 @@ from elevenlabs import (
 )
 from elevenlabs.realtime.connection import RealtimeConnection
 from Foundation import NSAttributedString, NSMakeRect, NSObject
-from pynput.keyboard import Controller, Key
 from PyObjCTools import AppHelper, MachSignals
 
 import media_duck
-from name_spelling import NameSpellings
-from vocabulary import parse_keyterms, parse_library
+from clipboard import paste_text
+from settings import MODES, MODEL_PROFILES, RecordingSettings, load_settings, save_settings
+from text_processing import TextProcessor, TextRules, join_live_segments, log_transcript_stage
 
 # QuickMacHotKey for global hotkey interception (blocks keypress from reaching other apps)
 from quickmachotkey import mask, quickHotKey
@@ -99,54 +95,8 @@ MAX_AUDIO_QUEUE_CHUNKS = 120  # ~30s of buffered audio at CHUNK_SIZE=4096
 CONNECT_TIMEOUT_SECONDS = 8.0
 FINAL_TRANSCRIPT_TIMEOUT_SECONDS = 2.5
 # Batch mode: one HTTP request per recording, sent after you stop.
-MODES = ("live", "batch")
 BATCH_MIN_TIMEOUT_SECONDS = 20  # longer recordings get 10 s + half their length
 BATCH_ATTEMPTS = 2  # the audio is still in memory, so a failed request is retried once
-TRANSCRIPT_DEBUG_LOG = os.getenv("DICTATION_TRANSCRIPT_DEBUG", "1") != "0"
-CHARACTER_REPLACEMENTS_PATH = os.path.join(
-    os.path.dirname(__file__), "character_replacements.json"
-)
-type ReplacementItems = list[tuple[str, str]]
-
-
-class TextRules(NamedTuple):
-    replacements: ReplacementItems
-    names: NameSpellings
-
-
-DEFAULT_CHARACTER_REPLACEMENTS = {
-    "纔": "才",
-}
-KEYTERMS_PATH = os.path.join(os.path.dirname(__file__), "keyterms.json")
-LIBRARY_PATH = os.path.join(os.path.dirname(__file__), "keyterm_library.json")
-
-# Model profiles, picked with --model.
-#   v2: the original setup, kept unchanged as a fallback.
-#   v3: Scribe v3 Live + keyterms.json + OpenCC s2tw (Taiwan characters:
-#       裡/才/啟/著 instead of s2t's 裏/纔/啓/着).
-MODEL_PROFILES = {
-    "v2": {
-        "model_id": "scribe_v2_realtime",
-        "batch_model_id": "scribe_v2",
-        "label": "Scribe v2 Realtime",
-        "opencc_config": "s2t",
-        "use_keyterms": False,
-    },
-    "v3": {
-        "model_id": "scribe_v3_live",
-        "batch_model_id": "scribe_v3",
-        "label": "Scribe v3 Live",
-        "opencc_config": "s2tw",
-        "use_keyterms": True,
-    },
-}
-TRAILING_STRIP_CHARS = "。"
-TRAILING_CUTOFF_DASH_CHARS = "-–—"
-DICTATION_ELLIPSIS_ARTIFACT_RE = re.compile(r"[.．]{2,}|…+")
-PASTE_REPLACEMENT_CHAR = "\ufffd"
-PASTE_ZERO_WIDTH_CHARS = frozenset(("\u200b", "\u200c", "\u200d", "\ufeff"))
-PASTE_ALLOWED_CONTROL_CHARS = frozenset(("\n", "\t", "\r"))
-
 
 # Sound effects (macOS system sounds)
 SOUND_START = "/System/Library/Sounds/Pop.aiff"  # Sound when recording starts
@@ -154,31 +104,7 @@ SOUND_STOP = "/System/Library/Sounds/Tink.aiff"  # Sound when recording stops
 SOUND_START_VOLUME = 0.25
 SOUND_STOP_VOLUME = 0.25
 
-# Live preview on/off and live/batch mode. Shared by v2 and v3 and kept across restarts.
-SETTINGS_PATH = os.path.expanduser(
-    "~/Library/Application Support/Dictation-App-11lab/settings.json"
-)
 NOTICE_SECONDS = 1.4  # how long the "預覽 開/關" capsule stays up
-
-
-def load_settings() -> dict:
-    try:
-        with open(SETTINGS_PATH, "r", encoding="utf-8") as file:
-            data = json.load(file)
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def save_settings(settings: dict):
-    try:
-        os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as file:
-            json.dump(settings, file, ensure_ascii=False, indent=2)
-    except OSError as e:
-        print(f"⚠️  Could not save settings: {e}")
-
-
 # Global state
 event_loop = None  # Store reference to the event loop
 async_loop_ready = threading.Event()  # Signals when async loop is initialized
@@ -237,22 +163,6 @@ def show_overlay_notice(text: str):
         AppHelper.callAfter(status_overlay.show_notice, text)
 
 
-def _log_preview_text(text: str, limit: int = 220) -> str:
-    """Build a single-line preview for transcript debug logs."""
-    safe = text.replace("\n", "\\n")
-    if len(safe) <= limit:
-        return safe
-    return safe[: limit - 3] + "..."
-
-
-def log_transcript_stage(session_id: int, stage: str, text: str):
-    """Print transcript text after each processing stage for debugging."""
-    if not TRANSCRIPT_DEBUG_LOG:
-        return
-    preview = _log_preview_text(text)
-    print(f"📊 [session {session_id}] {stage} (len={len(text)}): {preview}")
-
-
 def pcm16_level(audio_data: bytes) -> tuple[int, float]:
     """Return peak and RMS amplitude for little-endian signed 16-bit PCM."""
     if not audio_data:
@@ -269,234 +179,6 @@ def pcm16_level(audio_data: bytes) -> tuple[int, float]:
     peak = max(abs(sample) for sample in samples)
     rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
     return peak, rms
-
-
-def remove_dictation_ellipsis_artifacts(text: str) -> str:
-    """Remove STT ellipsis pause/cutoff artifacts anywhere in the transcript.
-
-    Scribe can emit "......" / "……" when speech drops or pauses. For dictation,
-    those are almost always noise, even mid-sentence. A single English period is
-    preserved because that may be intentional punctuation.
-    """
-    return DICTATION_ELLIPSIS_ARTIFACT_RE.sub("", text)
-
-
-def strip_trailing_final_punctuation(text: str) -> str:
-    """Strip dictation artifacts that should never be pasted.
-
-    Ellipsis artifacts are removed anywhere: "它有一個......this" -> "它有一個this".
-    Dash cutoff markers are only removed at the end: "它有一個--" -> "它有一個".
-    Internal dashes/hyphens are preserved.
-    """
-    stripped = remove_dictation_ellipsis_artifacts(text).rstrip()
-
-    while stripped:
-        before = stripped
-        stripped = stripped.rstrip(TRAILING_STRIP_CHARS).rstrip()
-        stripped = stripped.rstrip(TRAILING_CUTOFF_DASH_CHARS).rstrip()
-
-        if stripped == before:
-            break
-
-    return stripped
-
-
-CJK_CHAR_RE = re.compile(r"[㐀-鿿豈-﫿぀-ヿ]")
-LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
-LATIN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]*")
-FULL_TO_HALF_PUNCT = {"，": ",", "。": ".", "？": "?", "！": "!", "；": ";", "：": ":"}
-HALF_TO_FULL_PUNCT = {",": "，", ".": "。", "?": "？", "!": "！", ";": "；", ":": "："}
-SENTENCE_END_FULL = "。？！"
-SENTENCE_END_HALF = ".?!"
-
-
-def _sentence_spans(text: str) -> list[tuple[int, int]]:
-    """Split into sentences: after 。？！ / newline, or after .?! followed by space or end."""
-    spans = []
-    start = 0
-    i = 0
-    n = len(text)
-    while i < n:
-        c = text[i]
-        boundary = c in SENTENCE_END_FULL or c == "\n" or (
-            c in SENTENCE_END_HALF and (i + 1 == n or text[i + 1].isspace())
-        )
-        if boundary:
-            j = i + 1
-            while j < n and text[j] in SENTENCE_END_FULL + SENTENCE_END_HALF:
-                j += 1
-            spans.append((start, j))
-            start = i = j
-        else:
-            i += 1
-    if start < n:
-        spans.append((start, n))
-    return spans
-
-
-def _half_mark_belongs_to_chinese(text: str, k: int) -> bool:
-    """Should the half-width mark at k become full-width (it sits in a Chinese sentence)?"""
-    c = text[k]
-    j = k + 1
-    while j < len(text) and text[j] == " ":
-        j += 1
-    nxt = text[j] if j < len(text) else ""
-    next_is_cjk = bool(nxt) and bool(CJK_CHAR_RE.match(nxt))
-    if c in ".?!":
-        # A whole English clause ending here ("上面—— Your agent needs your input. 上面有…")
-        # keeps its own mark; a word or two inside Chinese ("變成 DGX?") gets the Chinese one.
-        before = text[:k]
-        last_cjk = max((m.end() for m in CJK_CHAR_RE.finditer(before)), default=0)
-        if len(LATIN_WORD_RE.findall(before[last_cjk:])) >= 3:
-            return False
-        if c == ".":
-            return next_is_cjk  # keeps 3.5, Node.js
-        return next_is_cjk or not nxt
-    # , ; : only when Chinese follows: keeps 10:30 and "DGX, Spark" as they are
-    return next_is_cjk
-
-
-def normalize_mixed_punctuation(text: str) -> str:
-    """English sentences get English punctuation, Chinese sentences get Chinese punctuation.
-
-    Scribe picks the punctuation style per stretch of speech, so a short English sentence said
-    between Chinese ones comes back as "Yeah，as expected，which is a good thing". The language is
-    decided per sentence, not per word: a Chinese sentence that contains English words
-    ("我剛剛選擇 GitHub Mobile，然後…") keeps its full-width marks.
-      * sentence with Latin letters and no CJK: ，。？！；： -> , . ? ! ; : (plus a space before the next word)
-      * sentence with CJK: , ; : . -> full-width when Chinese follows; ? ! -> full-width at the end too
-    """
-    if not text:
-        return text
-    english_at = [False] * len(text)
-    chinese_at = [False] * len(text)
-    for s, e in _sentence_spans(text):
-        segment = text[s:e]
-        has_cjk = bool(CJK_CHAR_RE.search(segment))
-        is_english = not has_cjk and bool(LATIN_CHAR_RE.search(segment))
-        for k in range(s, e):
-            english_at[k] = is_english
-            chinese_at[k] = has_cjk
-
-    out: list[str] = []
-    skip_spaces = False
-    for k, c in enumerate(text):
-        if skip_spaces:
-            if c == " ":
-                continue
-            skip_spaces = False
-        nxt = text[k + 1] if k + 1 < len(text) else ""
-        if english_at[k] and c in FULL_TO_HALF_PUNCT:
-            out.append(FULL_TO_HALF_PUNCT[c])
-            if nxt and not nxt.isspace() and nxt not in FULL_TO_HALF_PUNCT and nxt not in HALF_TO_FULL_PUNCT:
-                out.append(" ")
-        elif chinese_at[k] and c in HALF_TO_FULL_PUNCT and _half_mark_belongs_to_chinese(text, k):
-            while out and out[-1] == " ":
-                out.pop()
-            out.append(HALF_TO_FULL_PUNCT[c])
-            skip_spaces = True
-        else:
-            out.append(c)
-    return "".join(out)
-
-
-DASH_RUN_RE = re.compile(r"\s*[—–―]+\s*")
-
-
-def remove_em_dashes(text: str) -> str:
-    """Drop the em/en dashes Scribe writes for pauses and restarts.
-
-    Scribe (v3 Live especially) marks a pause or a changed thought with "——"
-    ("我待會我就——你要幫我"); there is no API option to turn that off. The dash
-    is removed; between two English words it becomes ", " so they don't run
-    together; before Chinese text after English, a space is kept. Plain hyphens
-    ("render-patch", "-") are not touched.
-    """
-
-    def replace(match: re.Match) -> str:
-        before = text[: match.start()]
-        after = text[match.end() :]
-        prev = before[-1:] if before else ""
-        nxt = after[:1]
-        prev_latin = prev.isascii() and prev.isalnum()
-        next_latin = nxt.isascii() and nxt.isalnum()
-        if not prev or not nxt:
-            return ""  # at the start or end: just drop it
-        if prev_latin and next_latin:
-            return ", "  # "devices——it's" -> "devices, it's"
-        if prev_latin or next_latin:
-            return " "  # "上面—— Your agent" -> "上面 Your agent"; "連——Line" -> "連 Line"
-        if prev in "，。？！、；：,.?!;:" or nxt in "，。？！、；：,.?!;:":
-            return ""
-        return "，"  # Chinese on both sides: a comma keeps the pause readable
-
-    return DASH_RUN_RE.sub(replace, text)
-
-
-def join_live_segments(segments: list[str]) -> str:
-    """Join the pieces Scribe Live committed during one recording into one text.
-
-    A long live recording comes back in several pieces, because Scribe commits
-    on its own about every 35 s. A piece that was cut mid-sentence ends with a
-    dash marker; the marker is dropped. A space is added only where an English
-    word meets the next word, the way Scribe spaces text inside one piece.
-    """
-    joined = ""
-    for segment in segments:
-        segment = segment.strip()
-        if not segment:
-            continue
-        joined = joined.rstrip(TRAILING_CUTOFF_DASH_CHARS).rstrip()
-        if not joined:
-            joined = segment
-            continue
-        prev, nxt = joined[-1], segment[0]
-        prev_latin = prev.isascii() and (prev.isalnum() or prev in ".,?!;:")
-        next_latin = nxt.isascii() and nxt.isalnum()
-        prev_cjk = bool(CJK_CHAR_RE.match(prev))
-        next_cjk = bool(CJK_CHAR_RE.match(nxt))
-        if (prev_latin and (next_latin or next_cjk)) or (prev_cjk and next_latin):
-            joined += " "
-        joined += segment
-    return joined
-
-
-def sanitize_for_paste(text: str) -> str:
-    """Remove damaged Unicode and invisible/control characters before paste."""
-    sanitized_chars = []
-    replacement_count = 0
-    zero_width_count = 0
-    control_count = 0
-
-    for char in text:
-        if char == PASTE_REPLACEMENT_CHAR:
-            replacement_count += 1
-            continue
-        if char in PASTE_ZERO_WIDTH_CHARS:
-            zero_width_count += 1
-            continue
-        if (
-            unicodedata.category(char) == "Cc"
-            and char not in PASTE_ALLOWED_CONTROL_CHARS
-        ):
-            control_count += 1
-            continue
-        sanitized_chars.append(char)
-
-    total_count = replacement_count + zero_width_count + control_count
-    if total_count:
-        categories = []
-        if replacement_count:
-            categories.append(f"u+fffd ×{replacement_count}")
-        if zero_width_count:
-            categories.append(f"zero-width ×{zero_width_count}")
-        if control_count:
-            categories.append(f"control ×{control_count}")
-        print(
-            f"🧹 Sanitized {total_count} chars before paste: " + ", ".join(categories)
-        )
-
-    return "".join(sanitized_chars)
 
 
 class StatusOverlay(NSObject):
@@ -804,35 +486,6 @@ class StatusOverlay(NSObject):
         self.text_height = 0
 
 
-def paste_text(text):
-    """Paste text using clipboard (much faster than typing)"""
-    text = sanitize_for_paste(text)
-
-    try:
-        # Save current clipboard
-        old_clipboard = pyperclip.paste()
-
-        # Copy text to clipboard
-        pyperclip.copy(text)
-
-        # Simulate Cmd+V to paste
-        keyboard_controller = Controller()
-        keyboard_controller.press(Key.cmd)
-        keyboard_controller.press("v")
-        keyboard_controller.release("v")
-        keyboard_controller.release(Key.cmd)
-
-        # Delay before restoring clipboard (gives time for paste and clipboard managers)
-        time.sleep(0.6)
-
-        # Restore old clipboard
-        pyperclip.copy(old_clipboard)
-    except Exception as e:
-        # Fallback to typing if paste fails
-        keyboard_controller = Controller()
-        keyboard_controller.type(text)
-
-
 class DictationApp:
     def __init__(self, chinese="tw", model="v3", mode="live", microphone="builtin"):
         self.profile = MODEL_PROFILES[model]
@@ -875,25 +528,10 @@ class DictationApp:
         self.sender_first_send_at: dict[int, float] = {}
         self.paste_lock = asyncio.Lock()
 
-        # Initialize Chinese character converter
-        # s2t: Simplified to Traditional, t2s: Traditional to Simplified
-        self.chinese_variant = chinese
-        if chinese == "tw":
-            self.chinese_converter = opencc.OpenCC(self.profile["opencc_config"])
-        else:
-            self.chinese_converter = opencc.OpenCC("t2s")
-        self._replacement_source: Optional[str] = None
-        self.character_replacement_items = list(DEFAULT_CHARACTER_REPLACEMENTS.items())
-        self._load_character_replacements()
-        self._keyterms_source: Optional[str] = None
-        self._keyterms_by_mode: dict[str, list[str]] = {"live": [], "batch": []}
-        self.keyterms = self._load_keyterms(self.mode)
-        self._library_source: Optional[str] = None
-        self._library: list[str] = []
-        self._names = NameSpellings({})
+        self.text = TextProcessor(self.profile["opencc_config"] if chinese == "tw" else "t2s")
+        self.settings = RecordingSettings(self.profile, chinese)
+        self.options = self.settings.snapshot(mode)
         self._pending_libraries: dict[int, list[str]] = {}
-        if self.profile["model_id"] == "scribe_v3_live":
-            self._load_library()
 
         # Initialize ElevenLabs client
         elevenlabs_key = os.getenv("ELEVENLABS_API_KEY")
@@ -916,7 +554,7 @@ class DictationApp:
         print("Dictation App Ready!")
         print(
             f"Model: {self.profile['label']} ({self.profile['model_id']}), "
-            f"OpenCC: {self.profile['opencc_config']}, keyterms: {len(self.keyterms)}"
+            f"OpenCC: {self.profile['opencc_config']}, keyterms: {len(self.options.keyterms)}"
         )
         print(
             f"Mode: {self.mode} "
@@ -1000,104 +638,6 @@ class DictationApp:
         except Exception as e:
             print(f"⚠️  Error stopping audio stream: {e}")
 
-    def _load_character_replacements(self) -> None:
-        """Publish a fresh list only after validating the entire file."""
-        try:
-            with open(CHARACTER_REPLACEMENTS_PATH, "r", encoding="utf-8") as file:
-                content = file.read()
-            if content == self._replacement_source:
-                return
-            loaded = json.loads(content)
-            if not isinstance(loaded, dict):
-                raise ValueError("top-level JSON value must be an object")
-
-            replacements = dict(DEFAULT_CHARACTER_REPLACEMENTS)
-            for source, target in loaded.items():
-                if not isinstance(source, str) or not isinstance(target, str):
-                    raise ValueError("all replacement keys and values must be strings")
-                if not source:
-                    raise ValueError("replacement keys cannot be empty strings")
-                replacements[source] = target
-        except (OSError, ValueError) as e:
-            print(
-                f"Failed to load character_replacements.json ({e}); "
-                f"keeping {len(self.character_replacement_items)} replacements"
-            )
-            return
-
-        self.character_replacement_items = sorted(
-            replacements.items(), key=lambda item: len(item[0]), reverse=True
-        )
-        self._replacement_source = content
-        print(f"🔤 Character replacements loaded: {len(self.character_replacement_items)}")
-
-    def _load_keyterms(self, mode: str) -> list[str]:
-        """Keep both selections so a mode switch during a bad save stays valid."""
-        previous = self._keyterms_by_mode[mode]
-        if not self.profile["use_keyterms"]:
-            return previous
-        try:
-            with open(KEYTERMS_PATH, "r", encoding="utf-8") as file:
-                content = file.read()
-            if content == self._keyterms_source:
-                return previous
-            selections = parse_keyterms(content)
-        except (OSError, ValueError) as e:
-            print(
-                f"Failed to load keyterms.json ({e}); "
-                f"keeping {len(previous)} {mode} terms"
-            )
-            return previous
-
-        self._keyterms_by_mode = selections
-        self._keyterms_source = content
-        print(
-            f"Keyterms loaded: live: {len(selections['live'])} "
-            f"({sum(map(len, selections['live']))} chars), batch: {len(selections['batch'])}"
-        )
-        return selections[mode]
-
-    def _load_library(self) -> None:
-        """Optional local vocabulary. Only an explicit [] clears the last good list."""
-        try:
-            with open(LIBRARY_PATH, encoding="utf-8") as file:
-                content = file.read()
-            if content == self._library_source:
-                return
-            library = parse_library(content)
-        except (OSError, ValueError) as e:
-            if self._library_source is not None or not isinstance(e, FileNotFoundError):
-                print(
-                    f"Failed to load keyterm_library.json ({e}); "
-                    f"keeping {len(self._library)} terms"
-                )
-            return
-        self._library_source = content
-        self._library = library.prompts
-        if self.chinese_variant == "tw":
-            self._names = NameSpellings(library.spellings)
-        print(f"Keyterm library loaded: {len(self._library)} terms")
-
-    @staticmethod
-    def apply_character_replacements(text: str, replacements: ReplacementItems) -> str:
-        """Apply literal character replacements using longest match first.
-
-        Prints a before/after log when any replacement actually fires, listing
-        which mappings were used.
-        """
-        original = text
-        applied: list[str] = []
-        for source, target in replacements:
-            if source in text:
-                count = text.count(source)
-                applied.append(f"{source}→{target} (×{count})")
-                text = text.replace(source, target)
-        if applied:
-            print(f"🔤 Replacements applied: {', '.join(applied)}")
-            print(f"   before: {original}")
-            print(f"   after:  {text}")
-        return text
-
     @staticmethod
     def _install_realtime_event_history_patch():
         """Record SDK-emitted events so early session_started can be replayed."""
@@ -1180,17 +720,12 @@ class DictationApp:
             self.session_peak_audio[current_session] = 0
             self.session_rms_sum[current_session] = 0.0
 
-            # Freeze settings until stop; background jobs retain this list by reference.
-            mode = self.mode
-            self._load_character_replacements()
-            self.keyterms = self._load_keyterms(mode)
-            batch = mode == "batch"
-            if self.profile["model_id"] == "scribe_v3_live":
-                self._load_library()
+            self.options = self.settings.snapshot(self.mode)
+            batch = self.options.mode == "batch"
             if batch:
-                self.batch_sessions[current_session] = self.keyterms
-            elif self._library:
-                self._pending_libraries[current_session] = self._library
+                self.batch_sessions[current_session] = self.options.keyterms
+            elif self.options.library:
+                self._pending_libraries[current_session] = self.options.library
 
             # Create a NEW queue for this session (isolates from previous sessions).
             # Batch keeps the whole recording, so its queue has no size limit.
@@ -1249,7 +784,7 @@ class DictationApp:
             # helper so overlapping starts cannot reuse another session's terms.
             original_build_websocket_url = realtime_client._build_websocket_url
             extra_query = urllib.parse.urlencode(
-                {"no_verbatim": "true", "keyterms": self.keyterms}, doseq=True
+                {"no_verbatim": "true", "keyterms": self.options.keyterms}, doseq=True
             )
 
             def build_websocket_url_with_extras(*args, **kwargs):
@@ -1490,7 +1025,7 @@ class DictationApp:
                     self._finish_batch_session(
                         old_audio_queue,
                         current_session,
-                        TextRules(self.character_replacement_items, self._names),
+                        self.options.rules,
                         self.batch_tail,
                     )
                 )
@@ -1502,7 +1037,7 @@ class DictationApp:
                     old_connection,
                     old_audio_queue,
                     current_session,
-                    TextRules(self.character_replacement_items, self._names),
+                    self.options.rules,
                     old_connect_task,
                 )
             )
@@ -1765,37 +1300,7 @@ class DictationApp:
         async with self.paste_lock:
             log_transcript_stage(session_id, "input.committed", text)
 
-            # Protect full names from both OpenCC and blanket replacements.
-            def normal(part: str) -> str:
-                converted = self.chinese_converter.convert(part)
-                if part == text:
-                    log_transcript_stage(session_id, "after.opencc", converted)
-                return self.apply_character_replacements(converted, rules.replacements)
-
-            converted_text = rules.names.convert(text, normal)
-            log_transcript_stage(
-                session_id, "after.character_replacements", converted_text
-            )
-
-            # Step 2a: no em dashes (Scribe's "——" for pauses and restarts).
-            dashless_text = remove_em_dashes(converted_text)
-            if dashless_text != converted_text:
-                print("➖ Removed em dashes")
-            converted_text = dashless_text
-
-            # Step 2b: English sentences get English punctuation, Chinese ones Chinese.
-            normalized_text = normalize_mixed_punctuation(converted_text)
-            if normalized_text != converted_text:
-                print("🔣 Normalized mixed-language punctuation")
-            converted_text = normalized_text
-            log_transcript_stage(session_id, "after.punctuation", converted_text)
-
-            # Step 3: Remove dictation cutoff artifacts.
-            stripped_text = strip_trailing_final_punctuation(converted_text)
-            if stripped_text != converted_text:
-                print("🧹 Stripped trailing dictation cutoff marker")
-            converted_text = stripped_text
-            log_transcript_stage(session_id, "after.strip_trailing", converted_text)
+            converted_text = self.text.render(text, rules, session_id)
 
             # A suppression replacement can intentionally remove the whole transcript.
             if not converted_text.strip():
@@ -1874,14 +1379,7 @@ class DictationApp:
             held = self.live_segments.get(session_id)
             if held:
                 new_text = join_live_segments([*held, new_text])
-            def normal(part: str) -> str:
-                converted = self.chinese_converter.convert(part)
-                for source, target in self.character_replacement_items:
-                    converted = converted.replace(source, target)
-                return converted
-
-            preview_text = self._names.convert(new_text, normal)
-            preview_text = normalize_mixed_punctuation(remove_em_dashes(preview_text))
+            preview_text = self.text.render(new_text, self.options.rules)
         except Exception:
             preview_text = new_text
         set_overlay_partial(preview_text)
