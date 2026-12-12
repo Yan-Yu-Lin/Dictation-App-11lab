@@ -20,12 +20,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 
-# Importing dictation registers global hotkeys; swap in a no-op so this script
-# never touches Hyper+D while the real app is running.
-import quickmachotkey  # noqa: E402
-
-quickmachotkey.quickHotKey = lambda **_: (lambda handler: handler)
-
 from ab_eval import to_pcm16k, tts  # noqa: E402
 
 import dictation  # noqa: E402
