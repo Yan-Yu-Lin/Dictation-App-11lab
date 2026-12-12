@@ -99,7 +99,9 @@ Switch with **Cmd+Option+Control+Shift+M** (Hyper+Shift+M). The choice is saved 
 uv run dictation.py --mode batch
 ```
 
-Both modes use the same keyterms, OpenCC conversion, replacements and clean-up. Compare them on the same audio without a microphone:
+With Scribe v3, edit `keyterms.json` (a JSON list of strings) and save. Both modes pick up changes at the start of the next recording, without a restart. If the file is missing or invalid, the last valid list stays in use. Save `[]` to clear it.
+
+Both modes use the same OpenCC conversion, replacements and clean-up. Compare them on the same audio without a microphone:
 
 ```bash
 uv run python eval/mode_check.py                # TTS sentences

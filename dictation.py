@@ -13,6 +13,7 @@ import array
 import signal
 import asyncio
 import base64
+import copy
 import json
 import math
 import os
@@ -832,7 +833,8 @@ class DictationApp:
         self.microphone = microphone
         self.audio_device_id: Optional[int] = None  # CoreAudio id of the open mic
         self.mode = mode  # "live" or "batch"; read when a recording starts
-        self.batch_sessions: set[int] = set()  # sessions recorded in batch mode
+        # Keep each batch's starting keyterms through upload and any retry.
+        self.batch_sessions: dict[int, list[str]] = {}
         self.batch_tail: Optional[asyncio.Task] = None  # newest batch job (paste order)
         # Live mode: text Scribe committed while still recording, pasted at stop.
         self.live_segments: dict[int, list[str]] = {}
@@ -873,9 +875,9 @@ class DictationApp:
         else:
             self.chinese_converter = opencc.OpenCC("t2s")
         self.character_replacement_items = self._load_character_replacements()
-        self.keyterms = (
-            self._load_keyterms() if self.profile["use_keyterms"] else []
-        )
+        self.keyterms: list[str] = []
+        if self.profile["use_keyterms"]:
+            self.keyterms = self._load_keyterms()
 
         # Initialize ElevenLabs client
         elevenlabs_key = os.getenv("ELEVENLABS_API_KEY")
@@ -1025,12 +1027,9 @@ class DictationApp:
                 isinstance(term, str) for term in loaded
             ):
                 raise ValueError("keyterms.json must be a JSON list of strings")
-        except FileNotFoundError:
-            print("⚠️  keyterms.json not found; running without keyterms")
-            return []
-        except (OSError, json.JSONDecodeError, ValueError) as e:
-            print(f"⚠️  Failed to load keyterms.json ({e}); running without keyterms")
-            return []
+        except (OSError, ValueError) as e:
+            print(f"Failed to load keyterms.json ({e}); keeping {len(self.keyterms)} terms")
+            return self.keyterms
 
         terms: list[str] = []
         total_chars = 0
@@ -1050,7 +1049,8 @@ class DictationApp:
             terms.append(term)
             total_chars += len(term)
 
-        print(f"🎯 Keyterms loaded: {len(terms)} ({total_chars} chars)")
+        if terms != self.keyterms:
+            print(f"🎯 Keyterms loaded: {len(terms)} ({total_chars} chars)")
         return terms
 
     def apply_character_replacements(self, text: str) -> str:
@@ -1154,10 +1154,12 @@ class DictationApp:
             self.session_peak_audio[current_session] = 0
             self.session_rms_sum[current_session] = 0.0
 
-            # The mode is fixed for the whole recording, even if it is switched meanwhile.
+            # Fix both the mode and the vocabulary for this recording.
+            if self.profile["use_keyterms"]:
+                self.keyterms = self._load_keyterms()
             batch = self.mode == "batch"
             if batch:
-                self.batch_sessions.add(current_session)
+                self.batch_sessions[current_session] = self.keyterms
 
             # Create a NEW queue for this session (isolates from previous sessions).
             # Batch keeps the whole recording, so its queue has no size limit.
@@ -1197,7 +1199,7 @@ class DictationApp:
                     self.audio_queue = None
                     self.audio_queue_session_id = None
                 self.commit_events.pop(current_session, None)
-                self.batch_sessions.discard(current_session)
+                self.batch_sessions.pop(current_session, None)
             return
 
         if batch:
@@ -1211,20 +1213,20 @@ class DictationApp:
                     "Realtime client unavailable in current ElevenLabs SDK"
                 )
 
-            if not getattr(realtime_client, "_dictation_url_patch", False):
-                original_build_websocket_url = realtime_client._build_websocket_url
-                # SDK 2.45 has no options for these, so append them to the URL.
-                extra_query = [("no_verbatim", "true")] + [
-                    ("keyterms", term) for term in self.keyterms
-                ]
+            # SDK 2.45 has no options for these. Patch only this connection's
+            # helper so overlapping starts cannot reuse another session's terms.
+            original_build_websocket_url = realtime_client._build_websocket_url
+            extra_query = urllib.parse.urlencode(
+                {"no_verbatim": "true", "keyterms": self.keyterms}, doseq=True
+            )
 
-                def build_websocket_url_with_extras(*args, **kwargs):
-                    url = original_build_websocket_url(*args, **kwargs)
-                    separator = "&" if "?" in url else "?"
-                    return f"{url}{separator}{urllib.parse.urlencode(extra_query)}"
+            def build_websocket_url_with_extras(*args, **kwargs):
+                url = original_build_websocket_url(*args, **kwargs)
+                separator = "&" if "?" in url else "?"
+                return f"{url}{separator}{extra_query}"
 
-                realtime_client._build_websocket_url = build_websocket_url_with_extras
-                realtime_client._dictation_url_patch = True
+            realtime_client = copy.copy(realtime_client)
+            realtime_client._build_websocket_url = build_websocket_url_with_extras
 
             connect_task = asyncio.create_task(
                 realtime_client.connect(
@@ -1585,7 +1587,7 @@ class DictationApp:
         self.stopping_sessions.discard(session_id)
         self.registered_connection_sessions.discard(session_id)
         self.session_started_sessions.discard(session_id)
-        self.batch_sessions.discard(session_id)
+        self.batch_sessions.pop(session_id, None)
         self.live_segments.pop(session_id, None)
         self.audio_callback_counts.pop(session_id, None)
         self.audio_drop_counts.pop(session_id, None)
@@ -1600,9 +1602,9 @@ class DictationApp:
         elif not self.is_recording:
             hide_overlay()
 
-    def _batch_request(self, pcm: bytes, timeout_seconds: int) -> str:
+    def _batch_request(self, pcm: bytes, timeout_seconds: int, keyterms: list[str]) -> str:
         """One blocking batch request (runs in a worker thread)."""
-        extra = {"keyterms": self.keyterms} if self.keyterms else {}
+        extra = {"keyterms": keyterms} if keyterms else {}
         response = self.elevenlabs.speech_to_text.convert(
             model_id=self.profile["batch_model_id"],
             file=("dictation.pcm", pcm, "application/octet-stream"),
@@ -1619,11 +1621,12 @@ class DictationApp:
         duration = len(pcm) / (SAMPLE_RATE * 2)
         timeout_seconds = int(max(BATCH_MIN_TIMEOUT_SECONDS, 10 + duration / 2))
         loop = asyncio.get_running_loop()
+        keyterms = self.batch_sessions[session_id]
         for attempt in range(1, BATCH_ATTEMPTS + 1):
             started = time.monotonic()
             try:
                 text = await loop.run_in_executor(
-                    None, self._batch_request, pcm, timeout_seconds
+                    None, self._batch_request, pcm, timeout_seconds, keyterms
                 )
             except Exception as e:
                 status = getattr(e, "status_code", None)
