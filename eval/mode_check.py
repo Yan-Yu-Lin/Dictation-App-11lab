@@ -76,13 +76,8 @@ async def speak(app, pcm: bytes, realtime: bool):
 
 async def settle(app):
     """Wait until every background job of this app has finished."""
-    for _ in range(600):
-        busy = [t for t in (app.cleanup_task, app.batch_tail) if t is not None and not t.done()]
-        if not busy and not app.paste_lock.locked():
-            await asyncio.sleep(0.3)  # live: the paste is scheduled just after the commit event
-            if not app.paste_lock.locked():
-                return
-        await asyncio.sleep(0.05)
+    if app.tail:
+        await app.tail
 
 
 async def one(app, pcm: bytes) -> tuple[str, float]:
@@ -164,13 +159,7 @@ async def checks(model: str):
     print(f"  bad key         -> pasted {len(pasted) - before} (want 0), notices {notices[notices_before:]}")
     app.elevenlabs = real
 
-    leftovers = {
-        name: getattr(app, name)
-        for name in ("batch_sessions", "stopping_sessions", "commit_events", "audio_callback_counts")
-        if getattr(app, name)
-    }
-    print(f"  leftover state  -> {leftovers or 'none'} (want none); "
-          f"is_recording={app.is_recording}, active={app.active_session_id}")
+    print(f"  still recording -> {app.is_recording} (want False)")
 
 
 LONG_SENTENCES = [
@@ -219,7 +208,7 @@ async def long_live(model: str):
     await app.start_recording()
     await speak(app, pcm, realtime=True)
     during = len(pasted) - before
-    held = len(app.live_segments.get(app.active_session_id, []))
+    held = len(app.active.segments) if app.active else 0
     await app.stop_recording()
     await settle(app)
     got = pasted[before:]
@@ -227,12 +216,7 @@ async def long_live(model: str):
     print(f"  pasted after stop      -> {len(got)} (want 1)")
     for text in got:
         print(f"  text ({len(text)} chars): {text}")
-    leftovers = {
-        name: getattr(app, name)
-        for name in ("live_segments", "stopping_sessions", "commit_events", "paste_tasks")
-        if getattr(app, name)
-    }
-    print(f"  leftover state         -> {leftovers or 'none'} (want none)")
+    print(f"  still recording -> {app.is_recording} (want False)")
 
 
 async def main():

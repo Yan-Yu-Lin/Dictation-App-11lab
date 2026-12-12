@@ -22,7 +22,6 @@ import sys
 import threading
 import time
 import urllib.parse
-from queue import Empty, Full, Queue
 from typing import Optional
 
 import pyaudio
@@ -44,7 +43,8 @@ import media_duck
 import text_processing
 from clipboard import paste_text
 from settings import MODES, MODEL_PROFILES, RecordingSettings, load_settings
-from text_processing import TextProcessor, TextRules, join_live_segments, log_transcript_stage
+from session import RecordingSession
+from text_processing import TextProcessor, join_live_segments, log_transcript_stage
 
 from hotkeys import install_hotkeys
 from overlay import StatusOverlay
@@ -56,7 +56,6 @@ SAMPLE_RATE = 16000  # 16kHz recommended by ElevenLabs
 CHUNK_SIZE = 4096  # Audio chunk size (0.25 seconds at 16kHz)
 AUDIO_FORMAT = pyaudio.paInt16  # 16-bit PCM
 CHANNELS = 1  # Mono
-MAX_AUDIO_QUEUE_CHUNKS = 120  # ~30s of buffered audio at CHUNK_SIZE=4096
 CONNECT_TIMEOUT_SECONDS = 8.0
 FINAL_TRANSCRIPT_TIMEOUT_SECONDS = 2.5
 # Batch mode: one HTTP request per recording, sent after you stop.
@@ -148,49 +147,16 @@ def pcm16_level(audio_data: bytes) -> tuple[int, float]:
 class DictationApp:
     def __init__(self, chinese="tw", model="v3", mode="live", microphone="builtin"):
         self.profile = MODEL_PROFILES[model]
-        # "builtin" = always record with the MacBook's own microphone (falls back to
-        # the system default when the lid is closed); "system" = the system default.
+        self.mode = mode
         self.microphone = microphone
-        self.audio_device_id: Optional[int] = None  # CoreAudio id of the open mic
-        self.mode = mode  # "live" or "batch"; read when a recording starts
-        # Keep each batch's starting keyterms through upload and any retry.
-        self.batch_sessions: dict[int, list[str]] = {}
-        self.batch_tail: Optional[asyncio.Task] = None  # newest batch job (paste order)
-        # Live mode: text Scribe committed while still recording, pasted at stop.
-        self.live_segments: dict[int, list[str]] = {}
-        self.paste_tasks: set[asyncio.Task] = set()
-        self.is_recording = False
+        self.audio_device_id = None
         self.audio_stream = None
-        self.audio_interface = None
-        self.connection = None
-        self.last_partial_text = ""
-        self.audio_queue = None  # Will be created per session
-        self.audio_queue_session_id = None
-        self.session_id = 0  # Track session number to handle parallel cleanup
-        self.current_sender_task = None  # Track the current send_audio_chunks task
-        self.session_lock = asyncio.Lock()  # Serialize start/stop
-        self.active_session_id: Optional[int] = (
-            None  # Identify which session events belong to
-        )
-        self.cleanup_task: Optional[asyncio.Task] = None
-        self.connect_tasks: dict[int, asyncio.Task] = {}
-        self.stopping_sessions: set[int] = set()
-        self.registered_connection_sessions: set[int] = set()
-        self.session_started_sessions: set[int] = set()
-        self.commit_events: dict[int, asyncio.Event] = {}
-        self.last_committed_text_by_session: dict[int, tuple[str, float]] = {}
-        self.audio_callback_counts: dict[int, int] = {}
-        self.audio_drop_counts: dict[int, int] = {}
-        self.sender_chunk_counts: dict[int, int] = {}
-        self.session_peak_audio: dict[int, int] = {}
-        self.session_rms_sum: dict[int, float] = {}
-        self.sender_first_send_at: dict[int, float] = {}
-        self.paste_lock = asyncio.Lock()
-
-        self.text = TextProcessor(self.profile["opencc_config"] if chinese == "tw" else "t2s")
+        self.active: RecordingSession | None = None
+        self._sequence = 0
+        self.tail: asyncio.Task | None = None
         self.settings = RecordingSettings(self.profile, chinese)
-        self.options = self.settings.snapshot(mode)
-        self._pending_libraries: dict[int, list[str]] = {}
+        self.text = TextProcessor(self.profile["opencc_config"] if chinese == "tw" else "t2s")
+        initial = self.settings.snapshot(mode)
 
         # Initialize ElevenLabs client
         elevenlabs_key = os.getenv("ELEVENLABS_API_KEY")
@@ -198,7 +164,6 @@ class DictationApp:
             print("ERROR: ELEVENLABS_API_KEY not found in .env file")
             sys.exit(1)
 
-        self._install_realtime_event_history_patch()
         self.elevenlabs = ElevenLabs(api_key=elevenlabs_key)
 
         print(f"ElevenLabs API Key: ...{elevenlabs_key[-4:]}")
@@ -208,12 +173,11 @@ class DictationApp:
         # close/open cycles on macOS because PortAudio/CoreAudio can produce
         # callbacks with all-zero buffers after rapid device teardown.
         self.audio_interface = pyaudio.PyAudio()
-        self.audio_stream = None
 
         print("Dictation App Ready!")
         print(
             f"Model: {self.profile['label']} ({self.profile['model_id']}), "
-            f"OpenCC: {self.profile['opencc_config']}, keyterms: {len(self.options.keyterms)}"
+            f"OpenCC: {self.profile['opencc_config']}, keyterms: {len(initial.keyterms)}"
         )
         print(
             f"Mode: {self.mode} "
@@ -224,6 +188,10 @@ class DictationApp:
         )
         print(f"Press Cmd+Option+Control+{TRIGGER_KEY.upper()} to start/stop recording")
         print("(Or press your Hyper Key + D if you have it configured)\n")
+
+    @property
+    def is_recording(self):
+        return self.active is not None
 
     def _wanted_microphone(self) -> Optional[int]:
         return media_duck.pick_microphone(prefer_builtin=self.microphone == "builtin")
@@ -297,252 +265,136 @@ class DictationApp:
         except Exception as e:
             print(f"⚠️  Error stopping audio stream: {e}")
 
-    @staticmethod
-    def _install_realtime_event_history_patch():
-        """Record SDK-emitted events so early session_started can be replayed."""
-        if getattr(RealtimeConnection, "_dictation_event_history_patch", False):
-            return
-
-        original_emit = RealtimeConnection._emit
-
-        def emit_with_history(connection, event, *args):
-            history = getattr(connection, "_dictation_event_history", None)
-            if history is None:
-                history = []
-                connection._dictation_event_history = history
-            history.append((event, args))
-            return original_emit(connection, event, *args)
-
-        RealtimeConnection._emit = emit_with_history
-        RealtimeConnection._dictation_event_history_patch = True
-
-    def _replay_early_session_started(self, connection, session_id: int):
-        """Replay session_started if the SDK emitted it before handlers existed."""
-        if session_id in self.session_started_sessions:
-            return
-
-        for event, args in getattr(connection, "_dictation_event_history", []):
-            event_value = getattr(event, "value", event)
-            if event_value != RealtimeEvents.SESSION_STARTED.value:
-                continue
-
-            data = args[0] if args else {}
-            print(f"🔁 Replaying early session_started event (session {session_id})")
-            self.on_session_started(data, session_id)
-            return
-
-    def _register_connection_handlers(self, connection, session_id: int):
-        """Register WebSocket event handlers once for a session."""
-        if session_id in self.registered_connection_sessions:
-            return
-
-        connection.on(
-            RealtimeEvents.SESSION_STARTED,
-            lambda data, sid=session_id: self.on_session_started(data, sid),
-        )
-        connection.on(
-            RealtimeEvents.PARTIAL_TRANSCRIPT,
-            lambda data, sid=session_id: self.on_partial_transcript(data, sid),
-        )
-        connection.on(
-            RealtimeEvents.COMMITTED_TRANSCRIPT,
-            lambda data, sid=session_id: self.on_committed_transcript(data, sid),
-        )
-        connection.on(
-            RealtimeEvents.ERROR,
-            lambda error, sid=session_id: self.on_error(error, sid),
-        )
-        connection.on(
-            RealtimeEvents.CLOSE,
-            lambda *_, sid=session_id: self.on_close(sid),
-        )
-        self.registered_connection_sessions.add(session_id)
-        self._replay_early_session_started(connection, session_id)
-
     async def start_recording(self):
-        """Start recording audio and connect to ElevenLabs"""
-        async with self.session_lock:
-            if self.is_recording:
-                return
-
-            self.is_recording = True
-            self.last_partial_text = ""
-
-            # Increment session ID for this new session
-            self.session_id += 1
-            current_session = self.session_id
-            self.active_session_id = current_session
-            self.commit_events[current_session] = asyncio.Event()
-            self.audio_callback_counts[current_session] = 0
-            self.audio_drop_counts[current_session] = 0
-            self.sender_chunk_counts[current_session] = 0
-            self.session_peak_audio[current_session] = 0
-            self.session_rms_sum[current_session] = 0.0
-
-            self.options = self.settings.snapshot(self.mode)
-            batch = self.options.mode == "batch"
-            if batch:
-                self.batch_sessions[current_session] = self.options.keyterms
-            elif self.options.library:
-                self._pending_libraries[current_session] = self.options.library
-
-            # Create a NEW queue for this session (isolates from previous sessions).
-            # Batch keeps the whole recording, so its queue has no size limit.
-            self.audio_queue = Queue(maxsize=0 if batch else MAX_AUDIO_QUEUE_CHUNKS)
-            self.audio_queue_session_id = current_session
-
-        # Start the existing stream object instead of closing/re-opening the
-        # CoreAudio device every session.
+        if self.active is not None:
+            return
+        # Only the event loop changes active. Publish a complete session before
+        # starting PortAudio and before yielding to hotkeys or socket callbacks.
+        self._sequence += 1
+        session = RecordingSession(self._sequence, self.settings.snapshot(self.mode))
+        self.active = session
         try:
             self._ensure_audio_stream()
             if not self.audio_stream.is_active():
                 self.audio_stream.start_stream()
-
-            play_sound(SOUND_START, SOUND_START_VOLUME)
-            set_media_ducking(True, self.audio_device_id)
-            set_overlay_recording()
-            print("\n🎙️  Recording started. Listening now...")
-            if batch:
-                print("📼 Batch mode: audio is sent when you stop")
-            else:
-                print("🔄 Connecting to ElevenLabs realtime...")
-        except Exception as e:
-            print(f"❌ Error starting audio stream: {e}")
-            set_media_ducking(False)
-            hide_overlay()
+        except Exception as exc:
+            self.active = None
+            print(f"Error starting audio stream: {exc}")
             if self.audio_stream is not None:
                 try:
                     self.audio_stream.close()
-                except Exception:
-                    pass
-                self.audio_stream = None
-                self.audio_device_id = None
-            async with self.session_lock:
-                if self.active_session_id == current_session:
-                    self.is_recording = False
-                    self.active_session_id = None
-                    self.audio_queue = None
-                    self.audio_queue_session_id = None
-                self.commit_events.pop(current_session, None)
-                self.batch_sessions.pop(current_session, None)
-                self._pending_libraries.pop(current_session, None)
+                except Exception as close_error:
+                    print(f"Error closing audio stream: {close_error}")
+            self.audio_stream = self.audio_device_id = None
             return
 
-        if batch:
-            return  # nothing to connect; stop_recording sends the audio
+        play_sound(SOUND_START, SOUND_START_VOLUME)
+        set_media_ducking(True, self.audio_device_id)
+        set_overlay_recording()
+        print(f"Recording started (session {session.id}, {session.options.mode})")
+        if session.batch:
+            return
 
-        # Connect to ElevenLabs Realtime API (outside lock to keep hotkey responsive)
+        session.connecting = asyncio.create_task(self._connect(session))
         try:
-            realtime_client = getattr(self.elevenlabs.speech_to_text, "realtime", None)
-            if realtime_client is None:
-                raise RuntimeError(
-                    "Realtime client unavailable in current ElevenLabs SDK"
-                )
-
-            # SDK 2.45 has no options for these. Patch only this connection's
-            # helper so overlapping starts cannot reuse another session's terms.
-            original_build_websocket_url = realtime_client._build_websocket_url
-            extra_query = urllib.parse.urlencode(
-                {"no_verbatim": "true", "keyterms": self.options.keyterms}, doseq=True
-            )
-
-            def build_websocket_url_with_extras(*args, **kwargs):
-                url = original_build_websocket_url(*args, **kwargs)
-                separator = "&" if "?" in url else "?"
-                return f"{url}{separator}{extra_query}"
-
-            realtime_client = copy.copy(realtime_client)
-            realtime_client._build_websocket_url = build_websocket_url_with_extras
-
-            connect_task = asyncio.create_task(
-                realtime_client.connect(
-                    RealtimeAudioOptions(
-                        model_id=self.profile["model_id"],
-                        audio_format=AudioFormat.PCM_16000,
-                        sample_rate=SAMPLE_RATE,
-                        commit_strategy=CommitStrategy.MANUAL,
-                        include_timestamps=False,
-                    )
-                )
-            )
-            self.connect_tasks[current_session] = connect_task
-
-            new_connection = await asyncio.wait_for(
-                connect_task,
-                timeout=CONNECT_TIMEOUT_SECONDS,
-            )
-            self._register_connection_handlers(new_connection, current_session)
-
-            # Stop may have happened while the websocket was connecting.
-            # In that case cleanup owns this connection and will flush buffered audio.
-            if current_session in self.stopping_sessions:
-                return
-
-            # If a stop happened during connect, drop this connection
-            if (not self.is_recording) or (self.active_session_id != current_session):
-                await new_connection.close()
-                return
-
-            # Only assign to self.connection after successfully creating it
-            # Verify session is still current (protect against stale starts)
-            if self.active_session_id != current_session:
-                await new_connection.close()
-                return
-
-            self.connection = new_connection
-
-            # Start sender only after websocket is ready.
-            # Audio captured before this point stays buffered in self.audio_queue.
-            self.current_sender_task = asyncio.create_task(
-                self.send_audio_chunks(
-                    new_connection, self.audio_queue, current_session
-                )
-            )
-
-        except asyncio.TimeoutError:
-            print(
-                f"❌ Timed out connecting to ElevenLabs after {CONNECT_TIMEOUT_SECONDS:.1f}s"
-            )
-            if current_session in self.stopping_sessions:
-                return
-            hide_overlay()
-            set_media_ducking(False)
-            self._stop_audio_stream()
-            if self.active_session_id == current_session:
-                self.audio_queue = None
-                self.audio_queue_session_id = None
-                self.current_sender_task = None
-                self.connection = None
-                self.is_recording = False
-                self.active_session_id = None
-            self.commit_events.pop(current_session, None)
-            self.connect_tasks.pop(current_session, None)
-            self.registered_connection_sessions.discard(current_session)
-            self._pending_libraries.pop(current_session, None)
+            connection = await asyncio.shield(session.connecting)
+        except Exception as exc:
+            if self.active is session:
+                self.active = None
+                set_media_ducking(False)
+                self._stop_audio_stream()
+                hide_overlay()
+                print(f"Connection failed (session {session.id}): {exc}")
             return
-        except Exception as e:
-            print(f"❌ Error connecting to ElevenLabs: {e}")
-            if current_session in self.stopping_sessions:
-                return
-            hide_overlay()
-            set_media_ducking(False)
-            self._stop_audio_stream()
-            if self.active_session_id == current_session:
-                self.audio_queue = None
-                self.audio_queue_session_id = None
-                self.current_sender_task = None
-                self.connection = None
-                self.is_recording = False
-                self.active_session_id = None
-            self.commit_events.pop(current_session, None)
-            self.connect_tasks.pop(current_session, None)
-            self.registered_connection_sessions.discard(current_session)
-            self._pending_libraries.pop(current_session, None)
+        # Stop may have detached this session during the handshake. Only its
+        # finalizer should send the buffered audio in that case.
+        if self.active is session:
+            session.sender = asyncio.create_task(self.send_audio_chunks(connection, session))
 
-    async def _send_audio(self, connection, session_id: int, pcm: bytes):
+    async def stop_recording(self, expected: RecordingSession | None = None):
+        session = self.active
+        if session is None or (expected is not None and session is not expected):
+            return
+        session.stopping = True
+        self.active = None
+        set_media_ducking(False)
+        play_sound(SOUND_STOP, SOUND_STOP_VOLUME)
+        set_overlay_finalizing()
+        self._stop_audio_stream()
+        print(
+            f"Session {session.id} stopped: callbacks={session.callbacks}, "
+            f"sent={session.sent}, queued={session.queue.qsize()}, drops={session.drops}"
+        )
+        # Detach immediately. Requests may overlap; pastes may not overtake.
+        self.tail = asyncio.create_task(self._finish(session, self.tail))
+
+    def _on_close(self, session):
+        if self.active is session:
+            print("Connection lost while recording; stopping session")
+            asyncio.create_task(self.stop_recording(expected=session))
+
+    def on_partial_transcript(self, data, session):
+        if session is not self.active:
+            return
+        text = data.get("text", "").strip()
+        if not text:
+            return
+        if session.segments:
+            text = join_live_segments([*session.segments, text])
+        try:
+            preview = self.text.render(text, session.options.rules)
+        except Exception as exc:
+            print(f"Preview conversion failed: {exc}")
+            preview = text
+        set_overlay_partial(preview)
+
+    async def _connect(self, session: RecordingSession):
+        realtime_client = getattr(self.elevenlabs.speech_to_text, "realtime", None)
+        if realtime_client is None:
+            raise RuntimeError(
+                "Realtime client unavailable in current ElevenLabs SDK"
+            )
+
+        # SDK 2.45 has no options for these. Patch only this connection's
+        # helper so overlapping starts cannot reuse another session's terms.
+        original_build_websocket_url = realtime_client._build_websocket_url
+        extra_query = urllib.parse.urlencode(
+            {"no_verbatim": "true", "keyterms": session.options.keyterms}, doseq=True
+        )
+
+        def build_websocket_url_with_extras(*args, **kwargs):
+            url = original_build_websocket_url(*args, **kwargs)
+            separator = "&" if "?" in url else "?"
+            return f"{url}{separator}{extra_query}"
+
+        realtime_client = copy.copy(realtime_client)
+        realtime_client._build_websocket_url = build_websocket_url_with_extras
+
+        # The SDK schedules its reader before returning. Register on this same
+        # task, without yielding again, so even session_started cannot race us.
+        async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
+            connection = await realtime_client.connect(RealtimeAudioOptions(
+                model_id=self.profile["model_id"],
+                audio_format=AudioFormat.PCM_16000,
+                sample_rate=SAMPLE_RATE,
+                commit_strategy=CommitStrategy.MANUAL,
+                include_timestamps=False,
+            ))
+        connection.on(RealtimeEvents.SESSION_STARTED,
+                      lambda _: print(f"Connected to ElevenLabs {self.profile['label']}"))
+        connection.on(RealtimeEvents.PARTIAL_TRANSCRIPT,
+                      lambda data: self.on_partial_transcript(data, session))
+        connection.on(RealtimeEvents.COMMITTED_TRANSCRIPT, session.accept_commit)
+        connection.on(RealtimeEvents.ERROR,
+                      lambda error: print(f"Scribe error (session {session.id}): {error}"))
+        connection.on(RealtimeEvents.CLOSE, lambda *_: self._on_close(session))
+        return connection
+
+    async def _send_audio(self, connection, session: RecordingSession, pcm: bytes):
         """The first chunk can come from normal capture or the stop-time flush."""
         audio = base64.b64encode(pcm).decode("ascii")
-        library = self._pending_libraries.pop(session_id, None)
+        library = session.options.library if session.first_chunk else None
+        session.first_chunk = False
         if not library:
             await connection.send({"audio_base_64": audio, "sample_rate": SAMPLE_RATE})
             return
@@ -559,295 +411,46 @@ class DictationApp:
             json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
         )
 
-    async def send_audio_chunks(self, connection, audio_queue: Queue, session_id: int):
-        """Send audio chunks from the queue to ElevenLabs for one session."""
-        print(f"📡 Sender task started (session {session_id})")
-        last_wait_log = time.monotonic()
+    async def send_audio_chunks(self, connection, session: RecordingSession):
         try:
-            while self.is_recording and self.active_session_id == session_id:
+            while not session.stopping:
                 try:
-                    # Get audio chunk from queue (non-blocking with timeout)
-                    try:
-                        audio_data = audio_queue.get(timeout=0.01)
-                    except Empty:
-                        now = time.monotonic()
-                        if now - last_wait_log >= 0.75:
-                            callback_count = self.audio_callback_counts.get(
-                                session_id, 0
-                            )
-                            print(
-                                f"📡 Waiting for audio chunks "
-                                f"(session {session_id}, callbacks={callback_count})"
-                            )
-                            last_wait_log = now
-                        await asyncio.sleep(0.01)
-                        continue
-
-                    await self._send_audio(connection, session_id, audio_data)
-                    chunk_count = self.sender_chunk_counts.get(session_id, 0) + 1
-                    self.sender_chunk_counts[session_id] = chunk_count
-                    chunk_peak, chunk_rms = pcm16_level(audio_data)
-                    if chunk_peak > self.session_peak_audio.get(session_id, 0):
-                        self.session_peak_audio[session_id] = chunk_peak
-                    self.session_rms_sum[session_id] = (
-                        self.session_rms_sum.get(session_id, 0.0) + chunk_rms
-                    )
-                    if chunk_count == 1:
-                        self.sender_first_send_at[session_id] = time.monotonic()
-                        callback_count = self.audio_callback_counts.get(session_id, 0)
-                        peak, rms = pcm16_level(audio_data)
-                        print(
-                            f"📡 First audio chunk sent "
-                            f"(session {session_id}, callbacks={callback_count}, "
-                            f"peak={peak}, rms={rms:.1f})"
-                        )
-                    elif chunk_count % 20 == 0:
-                        callback_count = self.audio_callback_counts.get(session_id, 0)
-                        drop_count = self.audio_drop_counts.get(session_id, 0)
-                        print(
-                            f"📡 Sent {chunk_count} audio chunks "
-                            f"(session {session_id}, callbacks={callback_count}, "
-                            f"drops={drop_count})"
-                        )
-
-                except Exception as e:
-                    print(f"⚠️  Error sending audio (session {session_id}): {e}")
+                    pcm = session.queue.get_nowait()
+                except Empty:
                     await asyncio.sleep(0.01)
-
-        except asyncio.CancelledError:
-            # Task was cancelled, clean exit
-            pass
+                    continue
+                await self._send_audio(connection, session, pcm)
+                session.sent += 1
+                peak, rms = pcm16_level(pcm)
+                session.peak = max(session.peak, peak)
+                session.rms_sum += rms
+                if session.sent == 1 or session.sent % 20 == 0:
+                    print(f"Session {session.id}: sent={session.sent}, peak={peak}, rms={rms:.1f}")
+        except Exception as exc:
+            print(f"Error sending audio (session {session.id}): {exc}")
+            self._on_close(session)
         finally:
-            callback_count = self.audio_callback_counts.get(session_id, 0)
-            chunk_count = self.sender_chunk_counts.get(session_id, 0)
-            drop_count = self.audio_drop_counts.get(session_id, 0)
-            session_peak = self.session_peak_audio.get(session_id, 0)
-            avg_rms = self.session_rms_sum.get(session_id, 0.0) / max(chunk_count, 1)
-            print(
-                f"📡 Sender task stopped (session {session_id}, "
-                f"sent={chunk_count}, callbacks={callback_count}, drops={drop_count}, "
-                f"peak={session_peak}, avg_rms={avg_rms:.1f})"
-            )
+            avg = session.rms_sum / max(session.sent, 1)
+            print(f"Session {session.id} sender stopped: peak={session.peak}, avg_rms={avg:.1f}")
 
-    async def stop_recording(self):
-        """Stop recording and commit the transcript"""
-        async with self.session_lock:
-            if not self.is_recording:
-                return
-
-            current_session = self.active_session_id or self.session_id
-
-            # Immediately stop recording to allow new session to start
-            self.is_recording = False
-            self.stopping_sessions.add(current_session)
-
-            # Bring playback back first, so the stop sound is not played into silence
-            set_media_ducking(False)
-            play_sound(SOUND_STOP, SOUND_STOP_VOLUME)
-            set_overlay_finalizing()
-
-            print("\n🛑 Recording stopped. Finalizing transcription...")
-
-            # Cancel sender task; any remaining buffered chunks are flushed in cleanup
-            if self.current_sender_task and not self.current_sender_task.done():
-                self.current_sender_task.cancel()
-                try:
-                    await self.current_sender_task  # Wait for cancellation to complete
-                except asyncio.CancelledError:
-                    pass  # Expected
-
-            # Stop capture so macOS can release the active mic indicator, but
-            # keep the same PortAudio stream object for the next session.
-            self._stop_audio_stream()
-
-            # Capture references to current session's resources
-            old_connection = self.connection
-            old_audio_queue = self.audio_queue
-            old_connect_task = self.connect_tasks.get(current_session)
-            queued_chunks = old_audio_queue.qsize() if old_audio_queue else 0
-            print(
-                f"📊 Session {current_session} audio summary before cleanup: "
-                f"callbacks={self.audio_callback_counts.get(current_session, 0)}, "
-                f"sent={self.sender_chunk_counts.get(current_session, 0)}, "
-                f"queued={queued_chunks}, "
-                f"drops={self.audio_drop_counts.get(current_session, 0)}"
-            )
-
-            # Clear references immediately so new session can start
-            self.connection = None
-            self.audio_queue = None
-            self.audio_queue_session_id = None
-            self.current_sender_task = None
-
-            if current_session in self.batch_sessions:
-                self.batch_tail = asyncio.create_task(
-                    self._finish_batch_session(
-                        old_audio_queue,
-                        current_session,
-                        self.options.rules,
-                        self.batch_tail,
-                    )
-                )
-                return
-
-            # Clean up old session asynchronously in background and remember task
-            self.cleanup_task = asyncio.create_task(
-                self._cleanup_session(
-                    old_connection,
-                    old_audio_queue,
-                    current_session,
-                    self.options.rules,
-                    old_connect_task,
-                )
-            )
-
-    async def _flush_remaining_audio(
-        self,
-        connection,
-        audio_queue: Optional[Queue],
-        session_to_cleanup: int,
-    ):
-        """Flush any buffered chunks that were captured before stop."""
-        if not connection or not audio_queue:
-            return
-
-        flushed = 0
-        while True:
-            try:
-                audio_data = audio_queue.get_nowait()
-            except Empty:
-                break
-
-            await self._send_audio(connection, session_to_cleanup, audio_data)
-            flushed += 1
-            self.sender_chunk_counts[session_to_cleanup] = (
-                self.sender_chunk_counts.get(session_to_cleanup, 0) + 1
-            )
-
-        if flushed > 0:
-            print(
-                f"📤 Flushed {flushed} buffered chunks (session {session_to_cleanup})"
-            )
-
-    async def _cleanup_session(
-        self,
-        connection,
-        audio_queue: Optional[Queue],
-        session_to_cleanup: int,
-        rules: TextRules,
-        connect_task: Optional[asyncio.Task] = None,
-    ):
-        """Clean up a session's resources in the background"""
+    async def _finish_live(self, session: RecordingSession):
+        # Wait for any in-flight frame instead of cancelling a send halfway.
+        assert session.connecting is not None
+        connection = await session.connecting
+        session.connecting = None
         try:
-            if connection is None and connect_task is not None:
-                try:
-                    connection = await asyncio.wait_for(
-                        asyncio.shield(connect_task),
-                        timeout=CONNECT_TIMEOUT_SECONDS,
-                    )
-                    self._register_connection_handlers(connection, session_to_cleanup)
-                    print(
-                        "🔌 WebSocket connected after stop; finalizing buffered audio"
-                    )
-                except asyncio.TimeoutError:
-                    print(
-                        "⚠️  Connection did not finish after stop; dropping buffered audio"
-                    )
-                except asyncio.CancelledError:
-                    print("⚠️  Connection task was cancelled during cleanup")
-                except Exception as e:
-                    print(f"⚠️  Connection failed during cleanup: {e}")
-
-            # Commit and close connection
-            if connection:
-                try:
-                    await self._flush_remaining_audio(
-                        connection, audio_queue, session_to_cleanup
-                    )
-
-                    # Reset the event so we wait for the commit caused by this stop.
-                    # Without this, prior auto-commit events (e.g. 90s periodic commit)
-                    # can make wait() return immediately and drop the final chunk.
-                    commit_event = self.commit_events.get(session_to_cleanup)
-                    if commit_event:
-                        commit_event.clear()
-
-                    await connection.commit()
-
-                    if commit_event:
-                        try:
-                            await asyncio.wait_for(
-                                commit_event.wait(),
-                                timeout=FINAL_TRANSCRIPT_TIMEOUT_SECONDS,
-                            )
-                        except asyncio.TimeoutError:
-                            print(
-                                "⚠️  Final transcript event timed out; closing session"
-                            )
-
-                except Exception as e:
-                    print(f"⚠️  Error finalizing transcript: {e}")
-
-            # Paste the whole recording in one go: the pieces Scribe committed
-            # on its own while you were still talking, plus the final piece.
-            self._paste_held_segments(session_to_cleanup, rules)
-
-            if connection:
-                try:
-                    await connection.close()
-                except Exception as e:
-                    print(f"⚠️  Error closing connection: {e}")
-                # A final piece that came in late (after the wait above timed
-                # out) is still pasted instead of being thrown away.
-                self._paste_held_segments(session_to_cleanup, rules)
-
-            print("✅ Transcription complete!\n")
-        except Exception as e:
-            print(f"⚠️  Error during cleanup: {e}")
-        finally:
-            self._forget_session(session_to_cleanup)
-            # Reset reference to this cleanup task
-            if self.cleanup_task is asyncio.current_task():
-                self.cleanup_task = None
-
-    def _paste_held_segments(self, session_id: int, rules: TextRules):
-        """Paste everything a live session has committed so far, as one text."""
-        segments = self.live_segments.pop(session_id, [])
-        if not segments:
-            return
-        if len(segments) > 1:
-            print(f"🧩 Joining {len(segments)} pieces (session {session_id})")
-        paste_task = asyncio.create_task(
-            self._process_final_transcript(
-                join_live_segments(segments), session_id, rules
-            )
-        )
-        self.paste_tasks.add(paste_task)
-        paste_task.add_done_callback(self.paste_tasks.discard)
-
-    def _forget_session(self, session_id: int):
-        """Drop a finished session's bookkeeping and hide the overlay if it is idle."""
-        self.commit_events.pop(session_id, None)
-        self.last_committed_text_by_session.pop(session_id, None)
-        self.connect_tasks.pop(session_id, None)
-        self.stopping_sessions.discard(session_id)
-        self.registered_connection_sessions.discard(session_id)
-        self.session_started_sessions.discard(session_id)
-        self.batch_sessions.pop(session_id, None)
-        self._pending_libraries.pop(session_id, None)
-        self.live_segments.pop(session_id, None)
-        self.audio_callback_counts.pop(session_id, None)
-        self.audio_drop_counts.pop(session_id, None)
-        self.sender_chunk_counts.pop(session_id, None)
-        self.session_peak_audio.pop(session_id, None)
-        self.session_rms_sum.pop(session_id, None)
-        self.sender_first_send_at.pop(session_id, None)
-        # Clear active session only if this cleanup belongs to the active one
-        if self.active_session_id == session_id:
-            self.active_session_id = None
-            hide_overlay()
-        elif not self.is_recording:
-            hide_overlay()
+            async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
+                if session.sender:
+                    await session.sender
+                for pcm in session.drain():
+                    await self._send_audio(connection, session, pcm)
+                    session.sent += 1
+                session.committed.clear()
+                await connection.commit()
+            await asyncio.wait_for(session.committed.wait(), FINAL_TRANSCRIPT_TIMEOUT_SECONDS)
+        except Exception as exc:
+            print(f"Error finalizing session {session.id}: {exc!r}")
+        return connection
 
     def _batch_request(self, pcm: bytes, timeout_seconds: int, keyterms: list[str]) -> str:
         """One blocking batch request (runs in a worker thread)."""
@@ -863,12 +466,16 @@ class DictationApp:
         )
         return (getattr(response, "text", "") or "").strip()
 
-    async def _transcribe_batch(self, pcm: bytes, session_id: int) -> Optional[str]:
+    async def _transcribe_batch(self, session: RecordingSession) -> Optional[str]:
         """Send one recording to the batch API. Returns None when it failed."""
+        session_id = session.id
+        pcm = b"".join(session.drain())
+        if not pcm:
+            return ""
         duration = len(pcm) / (SAMPLE_RATE * 2)
         timeout_seconds = int(max(BATCH_MIN_TIMEOUT_SECONDS, 10 + duration / 2))
         loop = asyncio.get_running_loop()
-        keyterms = self.batch_sessions[session_id]
+        keyterms = session.options.keyterms
         for attempt in range(1, BATCH_ATTEMPTS + 1):
             started = time.monotonic()
             try:
@@ -900,208 +507,58 @@ class DictationApp:
                 return text
         return None
 
-    async def _finish_batch_session(
-        self,
-        audio_queue: Optional[Queue],
-        session_id: int,
-        rules: TextRules,
-        previous: Optional[asyncio.Task] = None,
-    ):
-        """Batch mode: send the whole recording in one request, then paste."""
+    async def _finish(self, session: RecordingSession, previous: asyncio.Task | None):
+        closing = None
+        text = None
         try:
-            text: Optional[str] = ""
-            try:
-                chunks = []
-                while audio_queue is not None:
-                    try:
-                        chunks.append(audio_queue.get_nowait())
-                    except Empty:
-                        break
-                pcm = b"".join(chunks)
-                if pcm:
-                    samples = array.array("h")
-                    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
-                    if sys.byteorder != "little":
-                        samples.byteswap()
-                    peak = max(max(samples), -min(samples)) if samples else 0
-                    print(
-                        f"📤 Sending {len(pcm) / (SAMPLE_RATE * 2):.1f}s of audio to "
-                        f"{self.profile['batch_model_id']} "
-                        f"(session {session_id}, peak={peak})"
-                    )
-                    text = await self._transcribe_batch(pcm, session_id)
-                else:
-                    print(f"🧹 No audio captured (session {session_id})")
-            finally:
-                self._forget_session(session_id)
+            if session.batch:
+                text = await self._transcribe_batch(session)
+            else:
+                connection = await self._finish_live(session)
+                text = session.take_text()
+                # Closing a socket must not delay posting the result.
+                closing = asyncio.create_task(connection.close())
+        except Exception as exc:
+            print(f"Session {session.id} failed: {exc!r}")
+        finally:
+            if not self.active and self.tail is asyncio.current_task():
+                hide_overlay()
 
-            # Longer recordings take longer to come back; keep the paste order.
-            if previous is not None and not previous.done():
-                await asyncio.wait({previous})
-
+        if previous and not previous.done():
+            await asyncio.wait({previous})
+        try:
             if text is None:
                 show_overlay_notice("轉錄失敗")
-                print("❌ Nothing pasted: batch transcription failed\n")
-                return
-            if text:
-                log_transcript_stage(session_id, "event.batch", text)
-                await self._process_final_transcript(text, session_id, rules)
-            else:
-                print("🧹 Suppressed empty/no-speech transcript")
-            print("✅ Transcription complete!\n")
-        except Exception as e:
-            print(f"⚠️  Error during batch transcription (session {session_id}): {e}")
+            elif text:
+                if session.batch:
+                    log_transcript_stage(session.id, "event.batch", text)
+                await self._process_final_transcript(text, session)
+        finally:
+            if closing:
+                try:
+                    await closing
+                except Exception as exc:
+                    print(f"Error closing connection: {exc}")
+                # A final response may have arrived between timeout and close.
+                if session.segments:
+                    await self._process_final_transcript(session.take_text(), session)
 
-    async def _process_final_transcript(
-        self, text: str, session_id: int, rules: TextRules
-    ):
-        """Process final transcript: convert characters, clean artifacts, paste."""
-        async with self.paste_lock:
-            log_transcript_stage(session_id, "input.committed", text)
-
-            converted_text = self.text.render(text, rules, session_id)
-
-            # A suppression replacement can intentionally remove the whole transcript.
-            if not converted_text.strip():
-                log_transcript_stage(session_id, "paste.skip_empty", converted_text)
-                print("🧹 Suppressed empty/no-speech transcript")
-                self.last_partial_text = ""
-                return
-
-            # Step 4: Paste (run in executor: paste_text sleeps while the
-            # clipboard restore is pending, which would stall the event loop)
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, paste_text, converted_text)
-            log_transcript_stage(session_id, "paste.output", converted_text)
-            print(f"\n✅ Pasted: {converted_text}\n")
-            self.last_partial_text = ""
+    async def _process_final_transcript(self, text: str, session: RecordingSession):
+        session_id = session.id
+        log_transcript_stage(session_id, "input.committed", text)
+        converted = self.text.render(text, session.options.rules, session_id)
+        if not converted.strip():
+            log_transcript_stage(session_id, "paste.skip_empty", converted)
+            return
+        await asyncio.to_thread(paste_text, converted)
+        log_transcript_stage(session_id, "paste.output", converted)
+        print(f"Pasted: {converted}")
 
     def audio_callback(self, in_data, frame_count, time_info, status):
-        """Callback for audio stream - put chunks in queue"""
-        # Capture session-bound references locally to prevent cross-session pollution.
-        session_id = self.active_session_id
-        queue_session_id = self.audio_queue_session_id
-        queue = self.audio_queue
-        if (
-            self.is_recording
-            and session_id is not None
-            and queue is not None
-            and queue_session_id == session_id
-        ):
-            callback_count = self.audio_callback_counts.get(session_id, 0) + 1
-            self.audio_callback_counts[session_id] = callback_count
-            if callback_count == 1 or callback_count % 20 == 0:
-                print(
-                    f"🎧 Audio callback active "
-                    f"(session {session_id}, callbacks={callback_count})"
-                )
-            try:
-                queue.put_nowait(in_data)
-            except Full:
-                # Keep newest audio if buffer is full
-                self.audio_drop_counts[session_id] = (
-                    self.audio_drop_counts.get(session_id, 0) + 1
-                )
-                try:
-                    queue.get_nowait()
-                except Empty:
-                    pass
-                try:
-                    queue.put_nowait(in_data)
-                except Full:
-                    pass
-
+        session = self.active
+        if session is not None:
+            session.capture(in_data)
         return (in_data, pyaudio.paContinue)
-
-    def on_session_started(self, data, session_id):
-        """Called when WebSocket session starts"""
-        self.session_started_sessions.add(session_id)
-        if session_id != self.active_session_id:
-            return
-        print(f"🔌 Connected to ElevenLabs {self.profile['label']}")
-
-    def on_partial_transcript(self, data, session_id):
-        """Called when partial transcript is received"""
-        if session_id != self.active_session_id:
-            return
-        new_text = data.get("text", "").strip()
-
-        if not new_text:
-            return
-
-        # Update internal state and show progress in console + live preview.
-        # Preview goes through OpenCC + replacements so it reads 繁體, not
-        # whatever variant Scribe happens to emit mid-stream.
-        self.last_partial_text = new_text
-        print(f"📝 Processing: {new_text}")
-        try:
-            held = self.live_segments.get(session_id)
-            if held:
-                new_text = join_live_segments([*held, new_text])
-            preview_text = self.text.render(new_text, self.options.rules)
-        except Exception:
-            preview_text = new_text
-        set_overlay_partial(preview_text)
-
-    def on_committed_transcript(self, data, session_id):
-        """Called when Scribe commits a piece of the transcript.
-
-        Nothing is pasted here. Scribe Live commits on its own about every 35 s
-        of a long recording; pasting those pieces right away put text into
-        whatever app had focus mid-speech. Pieces are held and pasted together
-        when the recording stops (see _cleanup_session).
-        """
-        try:
-            if session_id not in self.commit_events:
-                return
-
-            final_text = data.get("text", "").strip()
-            if not final_text:
-                return
-
-            log_transcript_stage(session_id, "event.committed", final_text)
-
-            # Deduplicate rapid repeated committed events for the same segment.
-            # Keep only near-identical repeats, allow same text later in long sessions.
-            now = time.monotonic()
-            last_committed = self.last_committed_text_by_session.get(session_id)
-            if last_committed:
-                last_text, last_time = last_committed
-                if last_text == final_text and (now - last_time) < 1.5:
-                    log_transcript_stage(session_id, "dedupe.skip", final_text)
-                    return
-            self.last_committed_text_by_session[session_id] = (final_text, now)
-
-            segments = self.live_segments.setdefault(session_id, [])
-            segments.append(final_text)
-            if session_id not in self.stopping_sessions:
-                print(
-                    f"⏸️  Holding piece {len(segments)} until you stop "
-                    f"(session {session_id})"
-                )
-        finally:
-            # Wake the stop path only after the text is stored, so the final
-            # piece is always part of the paste.
-            commit_event = self.commit_events.get(session_id)
-            if commit_event and event_loop:
-                event_loop.call_soon_threadsafe(commit_event.set)
-
-    def on_error(self, error, session_id):
-        """Called when an error occurs"""
-        if session_id != self.active_session_id:
-            return
-        print(f"❌ Error: {error}")
-
-    def on_close(self, session_id):
-        """Called when connection closes"""
-        if session_id != self.active_session_id:
-            return
-        print("🔌 Connection closed")
-        # If the server dropped us mid-recording (auth error, network loss),
-        # abort the session instead of letting the sender spin on a dead socket.
-        if self.is_recording and event_loop:
-            print("⚠️  Connection lost while recording; stopping session")
-            asyncio.run_coroutine_threadsafe(self.stop_recording(), event_loop)
 
     def cleanup(self):
         """Clean up resources"""

@@ -59,12 +59,12 @@ class FirstChunkTests(unittest.IsolatedAsyncioTestCase):
     async def capture(self, client, *, flush=False):
         ws = self.connect.return_value = AsyncMock()
         await client.start_recording()
-        client.audio_queue.put(b"aa")
+        client.active.capture(b"aa")
         if not flush:
             await asyncio.sleep(0)  # send first chunk before stop
-        client.audio_queue.put(b"bb")
+        client.active.capture(b"bb")
         await client.stop_recording()
-        await client.cleanup_task
+        await client.tail
         frames = [json.loads(c.args[0]) for c in ws.send.await_args_list]
         self.assertEqual([f["audio_base_64"] for f in frames], ["YWE=", "YmI=", ""])
         self.assertNotIn("keyterm_library", frames[1])
@@ -88,11 +88,11 @@ class FirstChunkTests(unittest.IsolatedAsyncioTestCase):
         client = make_app("batch", "v3")
         convert = client.elevenlabs.speech_to_text.convert = Mock(return_value=Mock(text=""))
         await client.start_recording()
-        assert client.audio_queue is not None
-        client.audio_queue.put(b"aa")
+        assert client.active is not None
+        client.active.capture(b"aa")
         await client.stop_recording()
-        assert client.batch_tail is not None
-        await client.batch_tail
+        assert client.tail is not None
+        await client.tail
         self.assertNotIn("keyterm_library", convert.call_args.kwargs)
 
 
