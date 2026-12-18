@@ -1,4 +1,4 @@
-"""Push the Mac's validated vocabulary to jason, manually or via launchd."""
+"""Push the Mac's validated vocabulary and replacements to jason, manually or via launchd."""
 
 import argparse
 import fcntl
@@ -16,44 +16,68 @@ from vocabulary import parse_keyterms, parse_library
 SCRIPT = Path(__file__).resolve()
 KEYTERMS = SCRIPT.with_name("keyterms.json")
 LIBRARY = SCRIPT.with_name("keyterm_library.json")
+REPLACEMENTS = SCRIPT.with_name("character_replacements.json")
 LABEL = "dev.arthurlin.dictation.sync-vocabulary"
 
-# Only the expected digest travels as an argument. SSH stdin is data, never
-# shell input. An interrupted stream can look like a clean EOF to cat.
+# Only the expected digest and a fixed file name travel as arguments. SSH stdin
+# is data, never shell input. An interrupted stream can look like a clean EOF to cat.
 RECEIVE = """\
+case "$2" in arthur-pixel.json|replacements.json) ;; *) exit 2 ;; esac
 cd /srv/dictate-gw/vocabulary
-tmp=$(mktemp .arthur-pixel.XXXXXXXX)
+tmp=$(mktemp ".$2.XXXXXXXX")
 trap 'rm -f "$tmp"' EXIT
 cat > "$tmp"
 printf '%s  %s\\n' "$1" "$tmp" | sha256sum --check --status
 chmod 0640 "$tmp"
-mv -fT "$tmp" arthur-pixel.json
+mv -fT "$tmp" "$2"
 """
 
 
-def payload() -> bytes:
+def vocabulary_payload() -> bytes:
     terms = parse_keyterms(KEYTERMS.read_text(encoding="utf-8"))
     library = parse_library(LIBRARY.read_text(encoding="utf-8"))
     snapshot = {**terms, "keyterm_library": library.prompts, "name_spellings": library.spellings}
     return json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def sync(force: bool) -> None:
+def replacements_payload() -> bytes:
+    """Same rules as settings.py: an object of non-empty string keys to string values."""
+    data = json.loads(REPLACEMENTS.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not all(
+        isinstance(k, str) and k and isinstance(v, str) for k, v in data.items()
+    ):
+        raise ValueError("invalid character replacements")
+    return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+# (what, remote file name, payload, state file suffix). The vocabulary keeps its
+# original state file so upgrading does not force a resend.
+TARGETS = (
+    ("Vocabulary", "arthur-pixel.json", vocabulary_payload, ""),
+    ("Replacements", "replacements.json", replacements_payload, ".replacements"),
+)
+INVALID = {
+    "Vocabulary": "check keyterms.json and keyterm_library.json",
+    "Replacements": "check character_replacements.json",
+}
+
+
+def push(what: str, remote: str, make_payload, suffix: str, force: bool) -> None:
     cache = Path.home() / "Library" / "Caches"
     cache.mkdir(parents=True, exist_ok=True)
-    with (cache / f"{LABEL}.sha256").open("a+b") as state:
+    with (cache / f"{LABEL}{suffix}.sha256").open("a+b") as state:
         # Serialize manual and launchd pushes, including reading the sources.
         fcntl.flock(state, fcntl.LOCK_EX)
-        data = payload()
+        data = make_payload()
         digest = hashlib.sha256(data).hexdigest()
         state.seek(0)
         if not force and state.read() == digest.encode("ascii"):
-            print("Vocabulary unchanged.")
+            print(f"{what} unchanged.")
             return
 
         # A lost SSH acknowledgement leaves the remote version unknown.
         state.truncate(0)
-        command = shlex.join(["/bin/sh", "-ec", RECEIVE, "sync-vocabulary", digest])
+        command = shlex.join(["/bin/sh", "-ec", RECEIVE, "sync-vocabulary", digest, remote])
         subprocess.run(
             [
                 "/usr/bin/ssh", "-T",
@@ -67,11 +91,27 @@ def sync(force: bool) -> None:
             input=data, check=True, timeout=45,
         )
         state.write(digest.encode("ascii"))
-        print("Vocabulary synced to jason.")
+        print(f"{what} synced to jason.")
+
+
+def sync(force: bool) -> int:
+    """An invalid file only skips its own push; network errors stop the run."""
+    status = 0
+    for what, remote, make_payload, suffix in TARGETS:
+        try:
+            push(what, remote, make_payload, suffix, force)
+        except (ValueError, RecursionError):
+            print(f"Invalid {what.lower()}; {INVALID[what]}.", file=sys.stderr)
+            status = 1
+    return status
 
 
 def install() -> None:
-    payload()  # Refuse invalid or missing inputs before replacing an existing job.
+    for what, _, make_payload, _ in TARGETS:
+        try:  # Refuse invalid or missing inputs before replacing an existing job.
+            make_payload()
+        except (ValueError, RecursionError):
+            raise ValueError(f"Invalid {what.lower()}; {INVALID[what]}.") from None
     agents = Path.home() / "Library" / "LaunchAgents"
     agents.mkdir(parents=True, exist_ok=True)
     path = agents / f"{LABEL}.plist"
@@ -79,7 +119,7 @@ def install() -> None:
         "Label": LABEL,
         # Do not resolve the venv interpreter symlink to the base Python.
         "ProgramArguments": [os.path.abspath(sys.executable), str(SCRIPT)],
-        "WatchPaths": [str(KEYTERMS), str(LIBRARY)],
+        "WatchPaths": [str(KEYTERMS), str(LIBRARY), str(REPLACEMENTS)],
         "RunAtLoad": True,
         "StartInterval": 300,
     }
@@ -103,9 +143,9 @@ def main() -> int:
         if args.install:
             install()
         else:
-            sync(args.force)
-    except (ValueError, RecursionError):
-        print("Invalid vocabulary; check keyterms.json and keyterm_library.json.", file=sys.stderr)
+            return sync(args.force)
+    except (ValueError, RecursionError) as exc:
+        print(exc, file=sys.stderr)
         return 1
     except OSError as exc:
         print(exc, file=sys.stderr)
