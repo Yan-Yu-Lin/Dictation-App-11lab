@@ -136,6 +136,21 @@ On Arthur's Mac, edit these two files only on the Mac. The optional LaunchAgent 
 
 The gateway must map `vocabulary_files.arthur-pixel` to `/srv/dictate-gw/vocabulary/arthur-pixel.json`. Its parent directory must be writable by `jason` with group `dictate-gw` and mode `2750` so new snapshots are readable by the service.
 
+### Vocabulary usage report
+
+Each paste is appended to `~/Library/Application Support/Dictation-App-11lab/history/YYYY-MM.jsonl` (raw Scribe text, pasted text, mode, model, vocabulary file digests, frontmost app). The files stay on this Mac with mode `0600` and months older than 180 days are removed at startup. Set `"history": false` in `settings.json` or `DICTATION_HISTORY=0` to stop recording. A failed write never blocks the paste.
+
+`vocab_stats.py` reads that history, the phone gateway history on jason and your Claude Code messages, then prints suggestions. It never edits the vocabulary files.
+
+```bash
+uv run vocab_stats.py                  # Markdown report: ranking, demote/promote, misheard, new candidates
+uv run vocab_stats.py --term cmux      # one term: counts, weeks, examples
+uv run vocab_stats.py --import-logs    # one-off import of ~/Library/Logs/Dictation-App-11lab
+uv run vocab_stats.py --no-phone --no-claude --days 30 --out report.md
+```
+
+Known mishearings are counted from two places: a `character_replacements.json` rule whose value is a vocabulary term, and the optional count-only `keyterm_aliases.json` (`{"cmux": ["C marks", "CMOX"]}`). Design notes: `VOCAB_STATS_DESIGN.md`.
+
 ### Quieting music while you dictate
 
 While a recording is running, the app quiets whatever the Mac is playing (see `media_duck.py`):

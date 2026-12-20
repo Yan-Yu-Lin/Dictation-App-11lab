@@ -1,6 +1,6 @@
 # 詞表使用統計：設計
 
-狀態：設計稿（2026-12-20），還沒實作。
+狀態：2026-12-20 已實作第 1、2 部分和 alias 計數、加詞前後對照、Claude Code 語料；手機 gateway 也開始記錄（Arthur 同意存全文）。修正對照（第 3 部分）還沒做。
 
 ## 要回答的問題
 
@@ -52,7 +52,7 @@ dictation.log / Claude Code 紀錄 ──► 一次性匯入（backfill）
   "v": 1,
   "ts": "2026-12-20T15:26:03+08:00",
   "platform": "mac",
-  "model": "v3",
+  "model": "scribe_v3_live",
   "mode": "live",
   "session": 100,
   "part": 1,
@@ -139,7 +139,7 @@ uv run vocab_stats.py --show-names    # 預設人名只顯示總數，不列名�
 
 ## 手機
 
-gateway 目前刻意不存文字，這是之前定好的隱私設計，不改。之後如果要看手機的情況，最多讓 gateway 只記「每個詞表詞出現幾次」的計數（不存句子），每天一個小 JSON。要等 Arthur 同意才做。
+原本 gateway 刻意不存文字。2026-12-20 Arthur 說 gateway 只有他自己用、不在意隱私，所以改成和 Mac 一樣存全文 JSONL（`platform: "phone"`、`source: "gateway"`），`vocab_stats.py` 透過 `ssh jason-ts` 讀取。
 
 ## 實作順序
 
