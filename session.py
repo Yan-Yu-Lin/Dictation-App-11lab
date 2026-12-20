@@ -28,6 +28,9 @@ class RecordingSession:
     sent: int = 0
     peak: int = 0
     rms_sum: float = 0.0
+    started_at: float = field(default_factory=time.monotonic)
+    stopped_at: float | None = None
+    parts: int = 0
 
     def __post_init__(self):
         self.queue = Queue(maxsize=0 if self.batch else MAX_AUDIO_QUEUE_CHUNKS)

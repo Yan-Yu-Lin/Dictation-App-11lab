@@ -1,7 +1,8 @@
 """Recording coordinator. All transitions run on the same asyncio event loop."""
 
 import asyncio
-from typing import TYPE_CHECKING
+import time
+from typing import TYPE_CHECKING, Callable
 
 from session import RecordingSession
 from settings import MODEL_PROFILES, RecordingSettings
@@ -10,12 +11,17 @@ from text_processing import TextProcessor, join_live_segments, log_transcript_st
 if TYPE_CHECKING:
     from audio import AudioCapture
     from transcription import Scribe
+    from usage_log import UsageLog
 
 
 class DictationApp:
     def __init__(self, *, model: str, mode: str, chinese: str, audio: "AudioCapture",
-                 scribe: "Scribe", feedback, paste):
+                 scribe: "Scribe", feedback, paste, history: "UsageLog | None" = None,
+                 target_app: Callable[[], str | None] | None = None):
         profile = MODEL_PROFILES[model]
+        self.profile = profile
+        self.history = history
+        self.target_app = target_app
         self.mode = mode
         self.audio = audio
         self.scribe = scribe
@@ -77,6 +83,7 @@ class DictationApp:
         if session is None or (expected is not None and session is not expected):
             return
         session.stopping = True
+        session.stopped_at = time.monotonic()
         self.active = None
         self.feedback.finalizing()
         self.audio.stop()
@@ -154,3 +161,28 @@ class DictationApp:
         await asyncio.to_thread(self.paste, converted)
         log_transcript_stage(session_id, "paste.output", converted)
         print(f"Pasted: {converted}")
+        self._record(session, text, converted)
+
+    def _record(self, session: RecordingSession, raw: str, final: str):
+        """One history line per paste; UsageLog swallows its own errors."""
+        if self.history is None:
+            return
+        try:
+            target = self.target_app() if self.target_app else None
+        except Exception:
+            target = None
+        session.parts += 1
+        stopped = session.stopped_at or time.monotonic()
+        self.history.append({
+            "platform": "mac",
+            "model": self.profile["batch_model_id" if session.batch else "model_id"],
+            "mode": session.options.mode,
+            "session": session.id,
+            "part": session.parts,
+            "seconds": round(stopped - session.started_at, 1),
+            "raw": raw,
+            "final": final,
+            "vocab": session.options.vocab,
+            "target_app": target,
+            "source": "app",
+        })

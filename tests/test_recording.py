@@ -15,6 +15,8 @@ from app import DictationApp
 from name_spelling import NameSpellings
 import settings
 import transcription
+from usage_log import UsageLog
+import usage_log
 from vocabulary import parse_keyterms, parse_library
 
 
@@ -212,6 +214,72 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         await client.stop_recording()
         await client.tail
         self.assertEqual(self.pasted, ["葉小臺說first"])
+
+
+class HistoryTests(RecordingTests):
+    def make_app(self, mode="live", model="v3", target=lambda: "com.example.app"):
+        self.history = UsageLog(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        return DictationApp(
+            model=model, mode=mode, chinese="tw", audio=Mock(), feedback=Mock(),
+            paste=self.pasted.append, scribe=transcription.Scribe(settings.MODEL_PROFILES[model]),
+            history=self.history, target_app=target,
+        )
+
+    def records(self):
+        return [json.loads(line) for path in sorted(self.history.directory.glob("*.jsonl"))
+                for line in path.read_text().splitlines()]
+
+    async def test_batch_paste_writes_one_record(self):
+        client = self.make_app("batch")
+        client.scribe.transcribe_batch = AsyncMock(return_value="这是test")
+        await client.start_recording()
+        await client.stop_recording()
+        await client.tail
+        self.assertEqual(self.pasted, ["這是first"])
+        [record] = self.records()
+        self.assertEqual(record["raw"], "这是test")
+        self.assertEqual(record["final"], "這是first")
+        self.assertEqual((record["platform"], record["model"], record["mode"]),
+                         ("mac", "scribe_v3", "batch"))
+        self.assertEqual((record["part"], record["target_app"], record["source"]),
+                         (1, "com.example.app", "app"))
+        self.assertEqual(set(record["vocab"]), {"keyterms", "library", "replacements"})
+        self.assertTrue(all(record["vocab"].values()))
+        self.assertGreaterEqual(record["seconds"], 0)
+
+    async def test_history_failures_never_block_paste(self):
+        client = self.make_app("batch", target=Mock(side_effect=RuntimeError("no app")))
+        client.scribe.transcribe_batch = AsyncMock(return_value="test")
+        client.history.directory = Path("/dev/null/history")  # cannot be created
+        await client.start_recording()
+        await client.stop_recording()
+        await client.tail
+        self.assertEqual(self.pasted, ["first"])
+
+    async def test_empty_result_is_not_recorded(self):
+        client = self.make_app("batch")
+        client.scribe.transcribe_batch = AsyncMock(return_value="")
+        await client.start_recording()
+        await client.stop_recording()
+        await client.tail
+        self.assertEqual(self.records(), [])
+
+
+class UsageLogTests(unittest.TestCase):
+    def test_prune_keeps_recent_months_only(self):
+        from datetime import date
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("2026-12.jsonl", "2026-06.jsonl", "2026-05.jsonl", "2025-12.jsonl", "notes.jsonl"):
+            (root / name).write_text("{}\n")
+        UsageLog(root, retention_days=180).prune(date(2026, 12, 20))
+        self.assertEqual(sorted(p.name for p in root.iterdir()),
+                         ["2026-05.jsonl", "2026-06.jsonl", "2026-12.jsonl", "notes.jsonl"])
+
+    def test_enabled_switches(self):
+        self.assertTrue(usage_log.enabled({}))
+        self.assertFalse(usage_log.enabled({"history": False}))
+        with patch.dict(os.environ, DICTATION_HISTORY="0"):
+            self.assertFalse(usage_log.enabled({}))
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import signal
 import subprocess
 import threading
 
-from AppKit import NSApplication
+from AppKit import NSApplication, NSWorkspace
 from dotenv import load_dotenv
 from Foundation import NSObject
 from PyObjCTools import AppHelper, MachSignals
@@ -21,6 +21,7 @@ from overlay import StatusOverlay
 from settings import MODES, MODEL_PROFILES, load_settings
 import text_processing
 from transcription import Scribe
+import usage_log
 
 # Sound effects (macOS system sounds)
 SOUND_START = "/System/Library/Sounds/Pop.aiff"  # Sound when recording starts
@@ -94,7 +95,13 @@ class AppDelegate(NSObject):
         print("Add Shift+D for preview, Shift+M for live/batch. Press Ctrl+C to exit.")
 
 
-def _worker(ready, feedback, chinese, model, mode, microphone):
+def frontmost_bundle_id():
+    """Bundle id of the app receiving the paste, for history only."""
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    return str(app.bundleIdentifier()) if app and app.bundleIdentifier() else None
+
+
+def _worker(ready, feedback, chinese, model, mode, microphone, history):
     async def run():
         scribe = Scribe(MODEL_PROFILES[model])
         audio = AudioCapture(microphone)
@@ -102,6 +109,7 @@ def _worker(ready, feedback, chinese, model, mode, microphone):
             app = DictationApp(
                 model=model, mode=mode, chinese=chinese, audio=audio,
                 scribe=scribe, feedback=feedback, paste=paste_text,
+                history=history, target_app=frontmost_bundle_id,
             )
             quit_requested = asyncio.Event()
             ready.set_result((app, asyncio.get_running_loop(), quit_requested))
@@ -124,8 +132,14 @@ def start_app(chinese="tw", enable_right_shift_ptt=True, model="v3", mode=None,
               duck_media=True, microphone="builtin"):
     load_dotenv()
     text_processing.TRANSCRIPT_DEBUG_LOG = os.getenv("DICTATION_TRANSCRIPT_DEBUG", "1") != "0"
+    stored = load_settings()
     if mode is None:
-        mode = load_settings().get("mode")
+        mode = stored.get("mode")
+    history = None
+    if usage_log.enabled(stored):
+        history = usage_log.UsageLog()
+        history.prune()
+        print(f"🗂️  Dictation history: {history.directory}")
     if mode not in MODES:
         mode = "live"
     feedback = DesktopFeedback(duck_media)
@@ -139,7 +153,7 @@ def start_app(chinese="tw", enable_right_shift_ptt=True, model="v3", mode=None,
 
     ready = Future()
     worker = threading.Thread(
-        target=_worker, args=(ready, feedback, chinese, model, mode, microphone), daemon=True
+        target=_worker, args=(ready, feedback, chinese, model, mode, microphone, history), daemon=True
     )
     worker.start()
     app, loop, quit_requested = ready.result()

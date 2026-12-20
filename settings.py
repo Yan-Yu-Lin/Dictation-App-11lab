@@ -1,5 +1,6 @@
 """Persistent preferences and hot-reloaded inputs for a single recording."""
 
+import hashlib
 import json
 import os
 from typing import NamedTuple, Optional
@@ -63,11 +64,19 @@ def save_settings(settings: dict):
         print(f"⚠️  Could not save settings: {e}")
 
 
+def _digest(content: Optional[str]) -> Optional[str]:
+    """Short fingerprint of a vocabulary file, so history can compare versions."""
+    if content is None:
+        return None
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
+
+
 class RecordingOptions(NamedTuple):
     mode: str
     keyterms: list[str]
     library: list[str]
     rules: TextRules
+    vocab: Optional[dict[str, Optional[str]]] = None
 
 
 class RecordingSettings:
@@ -89,8 +98,14 @@ class RecordingSettings:
         terms = self._load_keyterms(mode)
         if self.profile["model_id"] == "scribe_v3_live":
             self._load_library()
+        vocab = {
+            "keyterms": _digest(self._keyterms_source),
+            "library": _digest(self._library_source),
+            "replacements": _digest(self._replacement_source),
+        }
         return RecordingOptions(
-            mode, terms, self._library, TextRules(self.character_replacement_items, self._names)
+            mode, terms, self._library,
+            TextRules(self.character_replacement_items, self._names), vocab,
         )
 
     def _load_character_replacements(self) -> None:
