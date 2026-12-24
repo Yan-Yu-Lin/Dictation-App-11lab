@@ -1,3 +1,5 @@
 {
-  "cmux": ["C marks", "CMOX"]
+  "cmux": ["C marks", "CMOX"],
+  "OMP": ["OMB"],
+  "Fable": ["Fibo"]
 }
